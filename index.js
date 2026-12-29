@@ -17,7 +17,7 @@
 
     const MAX_SEEN = 500;
 
-    const { findByProps, findByStoreName } = vendetta.metro;
+    const { findByProps, findByStoreName, findByName } = vendetta.metro;
     const { FluxDispatcher, React, ReactNative } = vendetta.metro.common;
     const { storage } = vendetta.plugin;
     const { useProxy } = vendetta.storage;
@@ -72,6 +72,7 @@
     let UserStore = null;
     let RestAPI = null;
     let run = null;
+    let unpatchGuard = null;
     const timers = new Set();
     const seen = new Set();
     const guildCache = new Map();
@@ -377,6 +378,44 @@
         catch (error) { log.error("handleMessage", error); }
     }
 
+    function toggleClaim() {
+        const next = setting("claimEnabled") === false;
+        storage.claimEnabled = next;
+        toast(`Auto-claim ${next ? "activado" : "desactivado"}`);
+        log.info(`claimEnabled=${next}`);
+    }
+
+    // Chat button. [component: ChatInputGuard | source: /eval check on user's build 2026-12-29 | verified live: render not yet seen]
+    function ClaimBar() {
+        useProxy(storage);
+        const { View, Text, Pressable } = ReactNative;
+        const h = React.createElement;
+        const on = setting("claimEnabled") !== false;
+        return h(View, { style: { flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 12, paddingBottom: 4 } },
+            h(Pressable, {
+                onPress: toggleClaim,
+                hitSlop: 8,
+                style: { backgroundColor: on ? "#3ba55d" : "#ed4245", paddingHorizontal: 14, paddingVertical: 5, borderRadius: 14 }
+            }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "700" } }, on ? "Claim: ON" : "Claim: OFF"))
+        );
+    }
+
+    function patchChatInput() {
+        try {
+            const guard = findByName("ChatInputGuard", false);
+            if (!guard || typeof guard.default !== "function") {
+                log.warn("ChatInputGuard no encontrado o no es funcion; sin boton, usa el interruptor del plugin");
+                return;
+            }
+            unpatchGuard = vendetta.patcher.after("default", guard, (args, ret) =>
+                React.createElement(React.Fragment, null, React.createElement(ClaimBar, null), ret)
+            );
+        } catch (e) {
+            unpatchGuard = null;
+            log.warn("no se pudo parchear ChatInputGuard; sin boton", e);
+        }
+    }
+
     function Settings() {
         useProxy(storage);
         const { View, Text, TextInput, Switch, ScrollView } = ReactNative;
@@ -437,9 +476,12 @@
             run = {};
             FluxDispatcher.subscribe("MESSAGE_CREATE", onMessage);
             FluxDispatcher.subscribe("MESSAGE_UPDATE", onMessage);
+            patchChatInput();
         },
         onUnload() {
             run = null;
+            try { unpatchGuard?.(); } catch (e) { /* gone */ }
+            unpatchGuard = null;
             try { FluxDispatcher?.unsubscribe("MESSAGE_CREATE", onMessage); } catch (e) { /* gone */ }
             try { FluxDispatcher?.unsubscribe("MESSAGE_UPDATE", onMessage); } catch (e) { /* gone */ }
             for (const timer of timers) clearTimeout(timer);
