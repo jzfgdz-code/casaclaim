@@ -385,7 +385,7 @@
         log.info(`claimEnabled=${next}`);
     }
 
-    // Chat button. [component: ChatInputGuard | source: /eval check on user's build 2026-12-29 | verified live: render not yet seen]
+    // Chat button. [components: ChannelHeader, ChannelMessages | source: /eval check on user's build 2026-12-29 | verified live: render not yet seen]
     function ClaimBar() {
         useProxy(storage);
         const { View, Text, Pressable } = ReactNative;
@@ -401,19 +401,29 @@
     }
 
     function patchChatInput() {
-        try {
-            const guard = findByName("ChatInputGuard", false);
-            if (!guard || typeof guard.default !== "function") {
-                log.warn("ChatInputGuard no encontrado o no es funcion; sin boton, usa el interruptor del plugin");
+        // [component, bar goes after it?]. ChannelHeader first: bar sits right under the header, top of the chat.
+        const targets = [["ChannelHeader", true], ["ChannelMessages", false]];
+        for (const [name, barAfter] of targets) {
+            try {
+                const mod = findByName(name, false);
+                if (!mod || typeof mod.default !== "function") {
+                    log.warn(`${name} no encontrado o no es funcion`);
+                    continue;
+                }
+                unpatchGuard = vendetta.patcher.after("default", mod, (args, ret) => {
+                    const bar = React.createElement(ClaimBar, null);
+                    return barAfter
+                        ? React.createElement(React.Fragment, null, ret, bar)
+                        : React.createElement(React.Fragment, null, bar, ret);
+                });
+                log.info(`boton parcheado en ${name}`);
                 return;
+            } catch (e) {
+                unpatchGuard = null;
+                log.warn(`no se pudo parchear ${name}`, e);
             }
-            unpatchGuard = vendetta.patcher.after("default", guard, (args, ret) =>
-                React.createElement(React.Fragment, null, React.createElement(ClaimBar, null), ret)
-            );
-        } catch (e) {
-            unpatchGuard = null;
-            log.warn("no se pudo parchear ChatInputGuard; sin boton", e);
         }
+        log.warn("sin boton en el chat; usa el interruptor del plugin");
     }
 
     function Settings() {
