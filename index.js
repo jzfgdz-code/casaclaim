@@ -73,6 +73,15 @@
     let RestAPI = null;
     let run = null;
     let unpatchGuard = null;
+    // In-memory counters (reset on reload) plus a persisted ring of the last 25 claim decisions.
+    const stats = { events: 0, comps: 0, disabled: 0, started: Date.now() };
+    function diag(entry) {
+        try {
+            const list = Array.isArray(storage.diag) ? storage.diag.slice(-24) : [];
+            list.push({ t: new Date().toISOString().slice(11, 19), ...entry });
+            storage.diag = list;
+        } catch (e) { /* storage unavailable */ }
+    }
     const timers = new Set();
     const seen = new Set();
     const guildCache = new Map();
@@ -288,6 +297,7 @@
     async function clickClaim({ messageId, channelId, guildId, applicationId, customId, messageFlags }) {
         if (!RestAPI?.post) {
             log.warn("RestAPI no encontrado; no se puede reclamar");
+            diag({ k: "claim-fail", why: "sin RestAPI" });
             return;
         }
         const payload = {
@@ -310,18 +320,22 @@
             });
             if (response?.status === 204) {
                 log.info(`Ticket reclamado en ${channelId} (${customId})`);
+                diag({ k: "claim-ok", ch: channelId, status: 204 });
                 return;
             }
             throw new Error(`HTTP ${response?.status}`);
         } catch (error) {
             const detail = String(error?.message ?? error?.body?.message ?? error).slice(0, 200);
             log.warn(`POST /interactions fallo en ${channelId}: ${detail}`);
+            diag({ k: "claim-fail", ch: channelId, why: detail, sess: !!payload.session_id });
             toast("CasaClaim: no se pudo reclamar el ticket");
         }
     }
 
     async function handleMessage(action) {
-        if (!action || setting("claimEnabled") === false) return;
+        if (!action) return;
+        stats.events++;
+        if (setting("claimEnabled") === false) { stats.disabled++; return; }
 
         let message = action.message;
         if (!message || !message.id) return;
@@ -333,16 +347,26 @@
             message = stored ?? message;
         }
         if (!Array.isArray(message.components) || !message.components.length) return;
+        stats.comps++;
 
         const key = `${channelId}:${message.id}`;
         if (seen.has(key)) return;
 
         const channel = ChannelStore?.getChannel?.(channelId);
-        if (!channel) return;
+        if (!channel) { diag({ k: "sin-canal", ch: channelId }); return; }
         const labels = claimLabels();
-        const button = labels.length ? collectButtons(message.components).find(c => isClaimButton(c, labels)) : null;
+        const buttons = collectButtons(message.components);
+        const button = labels.length ? buttons.find(c => isClaimButton(c, labels)) : null;
+        const ticket = isTicketChannel(channel);
+        diag({
+            k: "msg",
+            ch: channel.name ?? null,
+            btn: buttons.map(b => `${b.label ?? "?"}|${String(b.custom_id ?? b.customId ?? "").slice(0, 24)}${b.disabled ? "|off" : ""}`),
+            picked: button ? (button.label ?? "id") : null,
+            ticket
+        });
         if (!button) return;
-        if (!isTicketChannel(channel)) return;
+        if (!ticket) return;
 
         const stored = MessageStore?.getMessage?.(channelId, message.id);
         const botId = message.author?.id ?? message.author_id ?? stored?.author?.id;
@@ -350,6 +374,7 @@
         const skipReason = await shouldSkipTicket({ message, channel, guildId, botId });
         if (skipReason) {
             log.info(`skip ${channel.name}: ${skipReason.reason} (${skipReason.zone})`);
+            diag({ k: "skip", ch: channel.name ?? null, why: skipReason.reason, zone: skipReason.zone });
             return;
         }
 
@@ -358,7 +383,7 @@
 
         const customId = button.custom_id ?? button.customId;
         const applicationId = message.application_id ?? message.applicationId ?? botId;
-        if (!applicationId) return;
+        if (!applicationId) { diag({ k: "sin-appid", ch: channel.name ?? null }); return; }
 
         const delay = clampInt(setting("claimDelayMs"), 0, 15000, DEFAULTS.claimDelayMs);
         later(() => clickClaim({
@@ -400,10 +425,67 @@
         );
     }
 
+    // Floating draggable button, rendered at the app root so it shows outside chats too.
+    // [component: AppContainer | source: /eval check on user's build 2026-12-29 | verified live: render not yet seen]
+    const BTN_W = 104;
+    const BTN_H = 30;
+    const clamp01 = n => (Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 0);
+
+    function FloatingClaim() {
+        useProxy(storage);
+        const { View, Text, PanResponder, Dimensions } = ReactNative;
+        const h = React.createElement;
+        const saved = storage.btnPos;
+        const initial = saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)
+            ? { x: clamp01(saved.x), y: clamp01(saved.y) }
+            : { x: 0.62, y: 0.16 };
+        const [pos, setPos] = React.useState(initial);
+        const posRef = React.useRef(pos);
+        const startRef = React.useRef(initial);
+        const responder = React.useRef(PanResponder.create({
+            onStartShouldSetPanResponder: () => true,
+            onMoveShouldSetPanResponder: () => true,
+            onPanResponderGrant: () => { startRef.current = { ...posRef.current }; },
+            onPanResponderMove: (_, g) => {
+                const { width, height } = Dimensions.get("window");
+                const next = {
+                    x: clamp01(startRef.current.x + g.dx / Math.max(1, width - BTN_W)),
+                    y: clamp01(startRef.current.y + g.dy / Math.max(1, height - BTN_H))
+                };
+                posRef.current = next;
+                setPos(next);
+            },
+            onPanResponderRelease: (_, g) => {
+                if (Math.abs(g.dx) + Math.abs(g.dy) < 8) toggleClaim();
+                else storage.btnPos = { ...posRef.current };
+            },
+            onPanResponderTerminate: () => { storage.btnPos = { ...posRef.current }; }
+        })).current;
+
+        const { width, height } = Dimensions.get("window");
+        const on = setting("claimEnabled") !== false;
+        return h(View, {
+            ...responder.panHandlers,
+            style: {
+                position: "absolute",
+                left: pos.x * Math.max(0, width - BTN_W),
+                top: pos.y * Math.max(0, height - BTN_H),
+                width: BTN_W,
+                height: BTN_H,
+                borderRadius: 15,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: on ? "#3ba55d" : "#ed4245",
+                elevation: 24,
+                zIndex: 9999
+            }
+        }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "700" } }, on ? "Claim: ON" : "Claim: OFF"));
+    }
+
     function patchChatInput() {
-        // [component, bar goes after it?]. ChannelHeader first: bar sits right under the header, top of the chat.
-        const targets = [["ChannelHeader", true], ["ChannelMessages", false]];
-        for (const [name, barAfter] of targets) {
+        // AppContainer first: floating button on every screen. Chat-only bars are the fallback if the root can't be patched.
+        const targets = [["AppContainer", "root"], ["ChannelHeader", "after"], ["ChannelMessages", "before"]];
+        for (const [name, mode] of targets) {
             try {
                 const mod = findByName(name, false);
                 if (!mod || typeof mod.default !== "function") {
@@ -411,8 +493,9 @@
                     continue;
                 }
                 unpatchGuard = vendetta.patcher.after("default", mod, (args, ret) => {
+                    if (mode === "root") return React.createElement(React.Fragment, null, ret, React.createElement(FloatingClaim, null));
                     const bar = React.createElement(ClaimBar, null);
-                    return barAfter
+                    return mode === "after"
                         ? React.createElement(React.Fragment, null, ret, bar)
                         : React.createElement(React.Fragment, null, bar, ret);
                 });
@@ -451,12 +534,21 @@
                 h(Text, { style: { color: "#888888" } }, "Auto-claim activado"),
                 h(Switch, { value: enabled, onValueChange: v => { storage.claimEnabled = !!v; } }));
 
+        const { Text: DText } = ReactNative;
+        const mins = Math.round((Date.now() - stats.started) / 60000);
+        const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
+        const diagBlock = h(View, { style: { padding: 12 } },
+            h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
+                `DIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\n` + (lines.join("\n") || "(sin entradas)"))
+        );
+
         return h(ScrollView, null,
             toggle,
             field("Etiquetas de boton (coma)", "claimLabels", DEFAULTS.claimLabels),
             field("Prefijo del canal", "claimPrefix", "ticket-"),
             field("IDs de categoria (coma)", "claimCategoryId", ""),
-            field("Delay en ms (0-15000)", "claimDelayMs", "0")
+            field("Delay en ms (0-15000)", "claimDelayMs", "0"),
+            diagBlock
         );
     }
 
