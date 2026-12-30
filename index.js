@@ -1,4 +1,5 @@
 (function () {
+    try { return (function () {
     "use strict";
 
     // Port of CasaAuto's claim path (BetterDiscord) to a Vendetta-style mobile plugin (Bunny / Revenge).
@@ -31,6 +32,19 @@
         warn: (...a) => { try { vendetta.logger.warn("[CasaClaim]", ...a); } catch (e) { /* no logger */ } },
         error: (...a) => { try { vendetta.logger.error("[CasaClaim]", ...a); } catch (e) { /* no logger */ } }
     };
+
+    const VERSION = "v9";
+    function fatal(e) {
+        const msg = String((e && (e.stack || e.message)) || e).slice(0, 300);
+        log.error("onLoad", e);
+        try { storage.lastError = msg; } catch (x) { /* no storage */ }
+        try { vendetta.ui.toasts.showToast("CasaClaim fallo al cargar: " + String((e && e.message) || e).slice(0, 140)); } catch (x) { /* no toasts */ }
+    }
+    function guarded(fn) {
+        return function () {
+            try { return fn.apply(this, arguments); } catch (e) { fatal(e); }
+        };
+    }
 
     function normalize(value) {
         return String(value ?? "")
@@ -642,7 +656,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `DIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `CasaClaim ${VERSION}\n${storage.lastError ? "ULTIMO ERROR: " + storage.lastError + "\n" : ""}DIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         const fixOn = setting("embedFix") !== false;
@@ -675,7 +689,7 @@
     }
 
     return {
-        onLoad() {
+        onLoad: guarded(function () {
             for (const key of Object.keys(DEFAULTS)) {
                 if (storage[key] === undefined) storage[key] = DEFAULTS[key];
             }
@@ -702,7 +716,7 @@
             FluxDispatcher.subscribe("MESSAGE_UPDATE", onMessage);
             patchEmbedFix();
             patchChatInput();
-        },
+        }),
         onUnload() {
             run = null;
             for (const un of unpatches) { try { un(); } catch (e) { /* gone */ } }
@@ -719,4 +733,16 @@
         },
         settings: Settings
     };
+})(); } catch (e) {
+        // Evaluation failed: return a stub that reports why, so the plugin can still be enabled and the error is visible.
+        return {
+            onLoad() {
+                const msg = String((e && (e.stack || e.message)) || e).slice(0, 300);
+                try { vendetta.logger.error("[CasaClaim] eval", e); } catch (x) { /* no logger */ }
+                try { vendetta.ui.toasts.showToast("CasaClaim fallo al evaluar: " + String((e && e.message) || e).slice(0, 140)); } catch (x) { /* no toasts */ }
+                try { vendetta.plugin.storage.lastError = msg; } catch (x) { /* no storage */ }
+            },
+            onUnload() {}
+        };
+    }
 })()
