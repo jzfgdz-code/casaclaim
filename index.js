@@ -72,7 +72,11 @@
     let UserStore = null;
     let RestAPI = null;
     let run = null;
-    let unpatchGuard = null;
+    let unpatches = [];
+    const patchReport = [];
+    let floatingMounted = 0;
+    const mountListeners = new Set();
+    const notifyMount = () => { for (const fn of mountListeners) { try { fn(); } catch (e) { /* unmounted */ } } };
     // In-memory counters (reset on reload) plus a persisted ring of the last 25 claim decisions.
     const stats = { events: 0, comps: 0, disabled: 0, started: Date.now() };
     function diag(entry) {
@@ -413,6 +417,14 @@
     // Chat button. [components: ChannelHeader, ChannelMessages | source: /eval check on user's build 2026-12-29 | verified live: render not yet seen]
     function ClaimBar() {
         useProxy(storage);
+        const [, force] = React.useState(0);
+        React.useEffect(() => {
+            const fn = () => force(n => n + 1);
+            mountListeners.add(fn);
+            return () => { mountListeners.delete(fn); };
+        }, []);
+        // Chat bar is the fallback: hidden while the floating overlay is mounted.
+        if (floatingMounted > 0) return null;
         const { View, Text, Pressable } = ReactNative;
         const h = React.createElement;
         const on = setting("claimEnabled") !== false;
@@ -439,6 +451,11 @@
         const initial = saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)
             ? { x: clamp01(saved.x), y: clamp01(saved.y) }
             : { x: 0.62, y: 0.16 };
+        React.useEffect(() => {
+            floatingMounted++;
+            notifyMount();
+            return () => { floatingMounted--; notifyMount(); };
+        }, []);
         const [pos, setPos] = React.useState(initial);
         const posRef = React.useRef(pos);
         const startRef = React.useRef(initial);
@@ -482,31 +499,30 @@
         }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "700" } }, on ? "Claim: ON" : "Claim: OFF"));
     }
 
-    function patchChatInput() {
-        // AppContainer first: floating button on every screen. Chat-only bars are the fallback if the root can't be patched.
-        const targets = [["AppContainer", "root"], ["ChannelHeader", "after"], ["ChannelMessages", "before"]];
-        for (const [name, mode] of targets) {
-            try {
-                const mod = findByName(name, false);
-                if (!mod || typeof mod.default !== "function") {
-                    log.warn(`${name} no encontrado o no es funcion`);
-                    continue;
-                }
-                unpatchGuard = vendetta.patcher.after("default", mod, (args, ret) => {
-                    if (mode === "root") return React.createElement(React.Fragment, null, ret, React.createElement(FloatingClaim, null));
-                    const bar = React.createElement(ClaimBar, null);
-                    return mode === "after"
-                        ? React.createElement(React.Fragment, null, ret, bar)
-                        : React.createElement(React.Fragment, null, bar, ret);
-                });
-                log.info(`boton parcheado en ${name}`);
-                return;
-            } catch (e) {
-                unpatchGuard = null;
-                log.warn(`no se pudo parchear ${name}`, e);
+    function patchOne(name, wrap) {
+        try {
+            const mod = findByName(name, false);
+            if (!mod || typeof mod.default !== "function") {
+                patchReport.push(`${name}:no-fn`);
+                return false;
             }
+            unpatches.push(vendetta.patcher.after("default", mod, (args, ret) => wrap(ret)));
+            patchReport.push(`${name}:ok`);
+            return true;
+        } catch (e) {
+            patchReport.push(`${name}:error`);
+            log.warn(`no se pudo parchear ${name}`, e);
+            return false;
         }
-        log.warn("sin boton en el chat; usa el interruptor del plugin");
+    }
+
+    function patchChatInput() {
+        // Overlay at the app root (all screens). Independent of the chat bar, which only shows while the overlay is not mounted.
+        patchOne("AppContainer", ret => React.createElement(React.Fragment, null, ret, React.createElement(FloatingClaim, null)));
+        // Chat bar: right under the header; if the header can't be patched, above the message list.
+        const done = patchOne("ChannelHeader", ret => React.createElement(React.Fragment, null, ret, React.createElement(ClaimBar, null)));
+        if (!done) patchOne("ChannelMessages", ret => React.createElement(React.Fragment, null, React.createElement(ClaimBar, null), ret));
+        log.info(`parches: ${patchReport.join(" ")}`);
     }
 
     function Settings() {
@@ -539,7 +555,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `DIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\n` + (lines.join("\n") || "(sin entradas)"))
+                `DIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         return h(ScrollView, null,
@@ -582,8 +598,10 @@
         },
         onUnload() {
             run = null;
-            try { unpatchGuard?.(); } catch (e) { /* gone */ }
-            unpatchGuard = null;
+            for (const un of unpatches) { try { un(); } catch (e) { /* gone */ } }
+            unpatches = [];
+            patchReport.length = 0;
+            floatingMounted = 0;
             try { FluxDispatcher?.unsubscribe("MESSAGE_CREATE", onMessage); } catch (e) { /* gone */ }
             try { FluxDispatcher?.unsubscribe("MESSAGE_UPDATE", onMessage); } catch (e) { /* gone */ }
             for (const timer of timers) clearTimeout(timer);
