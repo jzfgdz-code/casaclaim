@@ -33,7 +33,7 @@
         error: (...a) => { try { vendetta.logger.error("[CasaClaim]", ...a); } catch (e) { /* no logger */ } }
     };
 
-    const VERSION = "v9";
+    const VERSION = "v9c";
     function fatal(e) {
         const msg = String((e && (e.stack || e.message)) || e).slice(0, 300);
         log.error("onLoad", e);
@@ -340,7 +340,7 @@
             diag({ k: "saludo-omitido", why: "no se encontro quien abrio el ticket", ch: channelId });
             return;
         }
-        const greet = String(setting("greetText") ?? DEFAULTS.greetText).replace(/\{user\}/g, `<@${openerId}>`).trim();
+        const greet = String(setting("greetText") ?? DEFAULTS.greetText).split("{user}").join(`<@${openerId}>`).trim();
         const follow = String(setting("followText") ?? DEFAULTS.followText).trim();
         if (greet) {
             const ok = await sendMessage(channelId, greet);
