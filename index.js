@@ -1,5 +1,4 @@
 (function () {
-    try { return (function () {
     "use strict";
 
     // Port of CasaAuto's claim path (BetterDiscord) to a Vendetta-style mobile plugin (Bunny / Revenge).
@@ -11,11 +10,7 @@
         claimPrefix: "",
         claimCategoryId: "",
         claimDelayMs: 0,
-        embedFix: true,
-        greetEnabled: true,
-        greetText: "Hola {user}",
-        followText: "En que te puedo ayudar?",
-        greetGapMs: 1200
+        embedFix: true
     };
     const CLAIM_BLOCK_WORDS = ["cerrar", "liberar", "close", "release", "unclaim", "delete", "borrar", "cancelar", "cancel"];
     const CLAIM_SKIP_PHRASES = ["no reclamar", "no claim", "no reclamar por favor"];
@@ -32,19 +27,6 @@
         warn: (...a) => { try { vendetta.logger.warn("[CasaClaim]", ...a); } catch (e) { /* no logger */ } },
         error: (...a) => { try { vendetta.logger.error("[CasaClaim]", ...a); } catch (e) { /* no logger */ } }
     };
-
-    const VERSION = "v9c";
-    function fatal(e) {
-        const msg = String((e && (e.stack || e.message)) || e).slice(0, 300);
-        log.error("onLoad", e);
-        try { storage.lastError = msg; } catch (x) { /* no storage */ }
-        try { vendetta.ui.toasts.showToast("CasaClaim fallo al cargar: " + String((e && e.message) || e).slice(0, 140)); } catch (x) { /* no toasts */ }
-    }
-    function guarded(fn) {
-        return function () {
-            try { return fn.apply(this, arguments); } catch (e) { fatal(e); }
-        };
-    }
 
     function normalize(value) {
         return String(value ?? "")
@@ -317,45 +299,7 @@
         try { vendetta.ui.toasts.showToast(text); } catch (e) { /* toasts unavailable */ }
     }
 
-    async function sendMessage(channelId, content) {
-        if (!RestAPI?.post) return false;
-        try {
-            const response = await RestAPI.post({
-                url: `/channels/${channelId}/messages`,
-                body: { content, nonce: makeNonce(), tts: false, flags: 0 },
-                timeout: 5000,
-                rejectWithError: true
-            });
-            return response?.status === 200;
-        } catch (error) {
-            log.warn(`no se pudo enviar mensaje en ${channelId}: ${String(error?.message ?? error?.body?.message ?? error).slice(0, 160)}`);
-            return false;
-        }
-    }
-
-    // After a successful claim: "Hola <@opener>", then the follow-up text a moment later.
-    async function runGreeting(channelId, openerId) {
-        if (setting("greetEnabled") === false) return;
-        if (!openerId) {
-            diag({ k: "saludo-omitido", why: "no se encontro quien abrio el ticket", ch: channelId });
-            return;
-        }
-        const greet = String(setting("greetText") ?? DEFAULTS.greetText).split("{user}").join(`<@${openerId}>`).trim();
-        const follow = String(setting("followText") ?? DEFAULTS.followText).trim();
-        if (greet) {
-            const ok = await sendMessage(channelId, greet);
-            diag({ k: "saludo", ok, ch: channelId });
-            if (!ok) return;
-        }
-        if (!follow) return;
-        const gap = clampInt(setting("greetGapMs"), 0, 15000, DEFAULTS.greetGapMs);
-        later(async () => {
-            const ok = await sendMessage(channelId, follow);
-            diag({ k: "seguimiento", ok, ch: channelId });
-        }, gap);
-    }
-
-    async function clickClaim({ messageId, channelId, guildId, applicationId, customId, messageFlags, openerId }) {
+    async function clickClaim({ messageId, channelId, guildId, applicationId, customId, messageFlags }) {
         if (!RestAPI?.post) {
             log.warn("RestAPI no encontrado; no se puede reclamar");
             diag({ k: "claim-fail", why: "sin RestAPI" });
@@ -382,7 +326,6 @@
             if (response?.status === 204) {
                 log.info(`Ticket reclamado en ${channelId} (${customId})`);
                 diag({ k: "claim-ok", ch: channelId, status: 204 });
-                runGreeting(channelId, openerId).catch(err => log.error("runGreeting", err));
                 return;
             }
             throw new Error(`HTTP ${response?.status}`);
@@ -447,10 +390,8 @@
         const applicationId = message.application_id ?? message.applicationId ?? botId;
         if (!applicationId) { diag({ k: "sin-appid", ch: channel.name ?? null }); return; }
 
-        const openerId = findTicketOpenerId(message, channel, botId);
         const delay = clampInt(setting("claimDelayMs"), 0, 15000, DEFAULTS.claimDelayMs);
         later(() => clickClaim({
-            openerId,
             messageId: message.id,
             channelId,
             guildId,
@@ -656,7 +597,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `CasaClaim ${VERSION}\n${storage.lastError ? "ULTIMO ERROR: " + storage.lastError + "\n" : ""}DIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `DIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         const fixOn = setting("embedFix") !== false;
@@ -666,19 +607,8 @@
                 h(Text, { style: { color: "#888888" } }, "Arreglo de embeds (error EmbedType)"),
                 h(Switch, { value: fixOn, onValueChange: v => { storage.embedFix = !!v; } }));
 
-        const greetOn = setting("greetEnabled") !== false;
-        const greetToggle = Forms?.FormSwitchRow
-            ? h(Forms.FormSwitchRow, { label: "Saludo al reclamar", value: greetOn, onValueChange: v => { storage.greetEnabled = !!v; } })
-            : h(View, { style: { flexDirection: "row", justifyContent: "space-between", padding: 12 } },
-                h(Text, { style: { color: "#888888" } }, "Saludo al reclamar"),
-                h(Switch, { value: greetOn, onValueChange: v => { storage.greetEnabled = !!v; } }));
-
         return h(ScrollView, null,
             toggle,
-            greetToggle,
-            field("Saludo ({user} = quien abrio el ticket)", "greetText", DEFAULTS.greetText),
-            field("Segundo mensaje", "followText", DEFAULTS.followText),
-            field("Espera entre mensajes en ms (0-15000)", "greetGapMs", "1200"),
             fixToggle,
             field("Etiquetas de boton (coma)", "claimLabels", DEFAULTS.claimLabels),
             field("Prefijo del canal", "claimPrefix", "ticket-"),
@@ -689,7 +619,7 @@
     }
 
     return {
-        onLoad: guarded(function () {
+        onLoad() {
             for (const key of Object.keys(DEFAULTS)) {
                 if (storage[key] === undefined) storage[key] = DEFAULTS[key];
             }
@@ -716,7 +646,7 @@
             FluxDispatcher.subscribe("MESSAGE_UPDATE", onMessage);
             patchEmbedFix();
             patchChatInput();
-        }),
+        },
         onUnload() {
             run = null;
             for (const un of unpatches) { try { un(); } catch (e) { /* gone */ } }
@@ -733,16 +663,4 @@
         },
         settings: Settings
     };
-})(); } catch (e) {
-        // Evaluation failed: return a stub that reports why, so the plugin can still be enabled and the error is visible.
-        return {
-            onLoad() {
-                const msg = String((e && (e.stack || e.message)) || e).slice(0, 300);
-                try { vendetta.logger.error("[CasaClaim] eval", e); } catch (x) { /* no logger */ }
-                try { vendetta.ui.toasts.showToast("CasaClaim fallo al evaluar: " + String((e && e.message) || e).slice(0, 140)); } catch (x) { /* no toasts */ }
-                try { vendetta.plugin.storage.lastError = msg; } catch (x) { /* no storage */ }
-            },
-            onUnload() {}
-        };
-    }
 })()
