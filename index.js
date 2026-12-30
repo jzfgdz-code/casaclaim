@@ -9,7 +9,8 @@
         claimLabels: "reclamar, claim, assumir, assumir ticket, pegar, pegar ticket, tomar, tomar ticket, atender, pick up, pick up ticket, claim ticket",
         claimPrefix: "",
         claimCategoryId: "",
-        claimDelayMs: 0
+        claimDelayMs: 0,
+        embedFix: true
     };
     const CLAIM_BLOCK_WORDS = ["cerrar", "liberar", "close", "release", "unclaim", "delete", "borrar", "cancelar", "cancel"];
     const CLAIM_SKIP_PHRASES = ["no reclamar", "no claim", "no reclamar por favor"];
@@ -78,7 +79,7 @@
     const mountListeners = new Set();
     const notifyMount = () => { for (const fn of mountListeners) { try { fn(); } catch (e) { /* unmounted */ } } };
     // In-memory counters (reset on reload) plus a persisted ring of the last 25 claim decisions.
-    const stats = { events: 0, comps: 0, disabled: 0, started: Date.now() };
+    const stats = { events: 0, comps: 0, disabled: 0, scrubbed: 0, started: Date.now() };
     function diag(entry) {
         try {
             const list = Array.isArray(storage.diag) ? storage.diag.slice(-24) : [];
@@ -499,6 +500,47 @@
         }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "700" } }, on ? "Claim: ON" : "Claim: OFF"));
     }
 
+    // Embed fix: Discord's native chat renderer crashes on embeds of type "components" (EmbedType has no such element
+    // in older app builds). Drop those embeds before the message reaches the stores. The link text stays in the message.
+    // [error: "EmbedType does not contain element with name 'components'" | seen on user's build 2026-12-30 | fix verified live: no]
+    const EMBED_EVENT = /MESSAGE|THREAD|FORUM|SEARCH|CHANNEL_PINS/;
+    function scrubEmbeds(node, depth, guard) {
+        if (!node || typeof node !== "object" || depth > 5 || guard.n++ > 6000) return;
+        if (Array.isArray(node)) {
+            for (const item of node) scrubEmbeds(item, depth + 1, guard);
+            return;
+        }
+        if (Array.isArray(node.embeds) && node.embeds.some(e => e && e.type === "components")) {
+            node.embeds = node.embeds.filter(e => !(e && e.type === "components"));
+            stats.scrubbed++;
+        }
+        for (const key of Object.keys(node)) {
+            const value = node[key];
+            if (value && typeof value === "object") scrubEmbeds(value, depth + 1, guard);
+        }
+    }
+
+    function patchEmbedFix() {
+        try {
+            if (!FluxDispatcher || typeof FluxDispatcher.dispatch !== "function") {
+                patchReport.push("embedfix:no-dispatcher");
+                return;
+            }
+            unpatches.push(vendetta.patcher.before("dispatch", FluxDispatcher, args => {
+                try {
+                    const payload = args?.[0];
+                    if (setting("embedFix") === false || !payload || typeof payload.type !== "string") return;
+                    if (!EMBED_EVENT.test(payload.type)) return;
+                    scrubEmbeds(payload, 0, { n: 0 });
+                } catch (e) { /* never block a dispatch */ }
+            }));
+            patchReport.push("embedfix:ok");
+        } catch (e) {
+            patchReport.push("embedfix:error");
+            log.warn("no se pudo instalar embedFix", e);
+        }
+    }
+
     function patchOne(name, wrap) {
         try {
             const mod = findByName(name, false);
@@ -555,11 +597,19 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `DIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `DIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
+
+        const fixOn = setting("embedFix") !== false;
+        const fixToggle = Forms?.FormSwitchRow
+            ? h(Forms.FormSwitchRow, { label: "Arreglo de embeds (error EmbedType)", value: fixOn, onValueChange: v => { storage.embedFix = !!v; } })
+            : h(View, { style: { flexDirection: "row", justifyContent: "space-between", padding: 12 } },
+                h(Text, { style: { color: "#888888" } }, "Arreglo de embeds (error EmbedType)"),
+                h(Switch, { value: fixOn, onValueChange: v => { storage.embedFix = !!v; } }));
 
         return h(ScrollView, null,
             toggle,
+            fixToggle,
             field("Etiquetas de boton (coma)", "claimLabels", DEFAULTS.claimLabels),
             field("Prefijo del canal", "claimPrefix", "ticket-"),
             field("IDs de categoria (coma)", "claimCategoryId", ""),
@@ -594,6 +644,7 @@
             run = {};
             FluxDispatcher.subscribe("MESSAGE_CREATE", onMessage);
             FluxDispatcher.subscribe("MESSAGE_UPDATE", onMessage);
+            patchEmbedFix();
             patchChatInput();
         },
         onUnload() {
