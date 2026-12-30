@@ -10,7 +10,11 @@
         claimPrefix: "",
         claimCategoryId: "",
         claimDelayMs: 0,
-        embedFix: true
+        embedFix: true,
+        greetEnabled: true,
+        greetText: "Hola {user}",
+        followText: "En que te puedo ayudar?",
+        greetGapMs: 1200
     };
     const CLAIM_BLOCK_WORDS = ["cerrar", "liberar", "close", "release", "unclaim", "delete", "borrar", "cancelar", "cancel"];
     const CLAIM_SKIP_PHRASES = ["no reclamar", "no claim", "no reclamar por favor"];
@@ -299,7 +303,52 @@
         try { vendetta.ui.toasts.showToast(text); } catch (e) { /* toasts unavailable */ }
     }
 
-    async function clickClaim({ messageId, channelId, guildId, applicationId, customId, messageFlags }) {
+    function sendMessage(channelId, content) {
+        if (!RestAPI || typeof RestAPI.post !== "function") return Promise.resolve(false);
+        try {
+            return RestAPI.post({
+                url: "/channels/" + channelId + "/messages",
+                body: { content: content, nonce: makeNonce(), tts: false, flags: 0 },
+                timeout: 5000,
+                rejectWithError: true
+            }).then(function (response) {
+                return !!response && response.status === 200;
+            }, function (error) {
+                log.warn("no se pudo enviar mensaje en " + channelId + ": " + String((error && (error.message || (error.body && error.body.message))) || error).slice(0, 160));
+                return false;
+            });
+        } catch (error) {
+            log.warn("no se pudo enviar mensaje en " + channelId, error);
+            return Promise.resolve(false);
+        }
+    }
+
+    // After a successful claim: "Hola <@opener>", then the follow-up text a moment later.
+    function runGreeting(channelId, openerId) {
+        if (setting("greetEnabled") === false) return;
+        if (!openerId) {
+            diag({ k: "saludo-omitido", why: "no se encontro quien abrio el ticket", ch: channelId });
+            return;
+        }
+        const greet = String(setting("greetText") || DEFAULTS.greetText).split("{user}").join("<@" + openerId + ">").trim();
+        const follow = String(setting("followText") || DEFAULTS.followText).trim();
+        const sendFollow = function () {
+            if (!follow) return;
+            const gap = clampInt(setting("greetGapMs"), 0, 15000, DEFAULTS.greetGapMs);
+            later(function () {
+                sendMessage(channelId, follow).then(function (ok) {
+                    diag({ k: "seguimiento", ok: ok, ch: channelId });
+                });
+            }, gap);
+        };
+        if (!greet) { sendFollow(); return; }
+        sendMessage(channelId, greet).then(function (ok) {
+            diag({ k: "saludo", ok: ok, ch: channelId });
+            if (ok) sendFollow();
+        });
+    }
+
+    async function clickClaim({ messageId, channelId, guildId, applicationId, customId, messageFlags, openerId }) {
         if (!RestAPI?.post) {
             log.warn("RestAPI no encontrado; no se puede reclamar");
             diag({ k: "claim-fail", why: "sin RestAPI" });
@@ -326,6 +375,7 @@
             if (response?.status === 204) {
                 log.info(`Ticket reclamado en ${channelId} (${customId})`);
                 diag({ k: "claim-ok", ch: channelId, status: 204 });
+                runGreeting(channelId, openerId);
                 return;
             }
             throw new Error(`HTTP ${response?.status}`);
@@ -390,8 +440,10 @@
         const applicationId = message.application_id ?? message.applicationId ?? botId;
         if (!applicationId) { diag({ k: "sin-appid", ch: channel.name ?? null }); return; }
 
+        const openerId = findTicketOpenerId(message, channel, botId);
         const delay = clampInt(setting("claimDelayMs"), 0, 15000, DEFAULTS.claimDelayMs);
         later(() => clickClaim({
+            openerId,
             messageId: message.id,
             channelId,
             guildId,
@@ -597,7 +649,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `DIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `CasaClaim v10\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         const fixOn = setting("embedFix") !== false;
@@ -607,8 +659,19 @@
                 h(Text, { style: { color: "#888888" } }, "Arreglo de embeds (error EmbedType)"),
                 h(Switch, { value: fixOn, onValueChange: v => { storage.embedFix = !!v; } }));
 
+        const greetOn = setting("greetEnabled") !== false;
+        const greetToggle = Forms?.FormSwitchRow
+            ? h(Forms.FormSwitchRow, { label: "Saludo al reclamar", value: greetOn, onValueChange: v => { storage.greetEnabled = !!v; } })
+            : h(View, { style: { flexDirection: "row", justifyContent: "space-between", padding: 12 } },
+                h(Text, { style: { color: "#888888" } }, "Saludo al reclamar"),
+                h(Switch, { value: greetOn, onValueChange: v => { storage.greetEnabled = !!v; } }));
+
         return h(ScrollView, null,
             toggle,
+            greetToggle,
+            field("Saludo ({user} = quien abrio el ticket)", "greetText", DEFAULTS.greetText),
+            field("Segundo mensaje", "followText", DEFAULTS.followText),
+            field("Espera entre mensajes en ms (0-15000)", "greetGapMs", "1200"),
             fixToggle,
             field("Etiquetas de boton (coma)", "claimLabels", DEFAULTS.claimLabels),
             field("Prefijo del canal", "claimPrefix", "ticket-"),
