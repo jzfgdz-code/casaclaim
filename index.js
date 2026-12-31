@@ -15,6 +15,7 @@
         greetText: "Buenas! {user}",
         followText: "",
         soundEnabled: true,
+        soundText: "Has reclamado un ticket",
         greetGapMs: 1200,
         skipPhrases: "no reclamar, no reclames, no reclamen, no reclamarlo, no lo reclames, no lo reclamen, no claim, no tomar, no atender, do not claim, dont claim, don t claim"
     };
@@ -307,25 +308,62 @@
         try { vendetta.ui.toasts.showToast(text); } catch (e) { /* toasts unavailable */ }
     }
 
-    // Audible/tactile confirmation. Tries Discord's own sound player, then vibration. Every step is best-effort.
-    function playClaimSound(ok) {
-        if (setting("soundEnabled") === false) return;
-        let played = "";
+    // Audible confirmation. Best-effort chain: native speech module, Discord's sound player, vibration.
+    function nativeProbe() {
+        const out = [];
         try {
-            const sm = findByProps("playSound");
-            if (sm && typeof sm.playSound === "function") {
-                sm.playSound(ok ? "message1" : "call_ringing_beat");
-                played = "playSound";
+            const NM = ReactNative && ReactNative.NativeModules ? ReactNative.NativeModules : {};
+            for (const name of Object.keys(NM)) {
+                const mod = NM[name];
+                if (!mod || typeof mod !== "object") continue;
+                const fns = Object.keys(mod).filter(k => typeof mod[k] === "function");
+                const hit = fns.filter(k => /speak|speech|say|playsound|play|sound|tts/i.test(k));
+                if (hit.length || /speech|speak|tts|sound|audio|media|player/i.test(name)) out.push(name + "[" + hit.slice(0, 6).join(",") + "]");
             }
-        } catch (e) { /* no sound module */ }
+        } catch (e) { /* probe failed */ }
+        return out;
+    }
+
+    function speakNative(text) {
+        const NM = ReactNative && ReactNative.NativeModules ? ReactNative.NativeModules : {};
+        for (const name of Object.keys(NM)) {
+            const mod = NM[name];
+            if (!mod || typeof mod.speak !== "function") continue;
+            try {
+                mod.speak(text);
+                return "speak:" + name;
+            } catch (e) { /* try next */ }
+        }
+        return "";
+    }
+
+    function playClaimSound(ok) {
+        if (setting("soundEnabled") === false) return "apagado";
+        const text = ok ? String(setting("soundText") || DEFAULTS.soundText) : "No se pudo reclamar el ticket";
+        const via = [];
+        try {
+            const r = speakNative(text);
+            if (r) via.push(r);
+        } catch (e) { /* no tts */ }
+        if (!via.length) {
+            try {
+                const sm = findByProps("playSound");
+                if (sm && typeof sm.playSound === "function") {
+                    sm.playSound(ok ? "message1" : "call_ringing_beat");
+                    via.push("playSound");
+                }
+            } catch (e) { /* no sound module */ }
+        }
         try {
             const V = ReactNative && ReactNative.Vibration;
             if (V && typeof V.vibrate === "function") {
                 V.vibrate(ok ? [0, 120] : [0, 80, 80, 80, 80, 80]);
-                played = played ? played + "+vibrar" : "vibrar";
+                via.push("vibrar");
             }
         } catch (e) { /* no vibration */ }
-        diag({ k: "sonido", ok: ok, via: played || "nada" });
+        const result = via.join("+") || "nada";
+        diag({ k: "sonido", ok: ok, via: result });
+        return result;
     }
 
     function sendMessage(channelId, content) {
@@ -695,7 +733,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `CasaClaim v15\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `CasaClaim v16\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\naudio: ${nativeProbe().join(" ") || "ningun modulo nativo candidato"}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         const fixOn = setting("embedFix") !== false;
@@ -715,7 +753,12 @@
         return h(ScrollView, null,
             toggle,
             h(Switch, { value: setting("soundEnabled") !== false, onValueChange: v => { storage.soundEnabled = !!v; } }),
-            h(Text, { style: { color: "#949ba4", fontSize: 12 } }, "Sonido/vibracion al reclamar"),
+            h(Text, { style: { color: "#949ba4", fontSize: 12 } }, "Sonido al reclamar"),
+            field("Frase hablada al reclamar", "soundText", DEFAULTS.soundText),
+            h(ReactNative.Pressable, {
+                onPress: () => { const r = playClaimSound(true); toast("Prueba de sonido: " + r); },
+                style: { margin: 12, padding: 10, borderRadius: 8, backgroundColor: "#5865f2", alignItems: "center" }
+            }, h(Text, { style: { color: "#ffffff", fontWeight: "700" } }, "Probar sonido")),
             greetToggle,
             field("Saludo ({user} = quien abrio el ticket)", "greetText", DEFAULTS.greetText),
             field("Segundo mensaje (vacio = no enviar)", "followText", ""),
