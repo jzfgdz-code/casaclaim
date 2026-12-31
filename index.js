@@ -344,13 +344,16 @@
                         const key2 = ++soundKey;
                         mgr.prepare(url, key2, {}, function (err2) {
                             if (err2) { done("prepare-b", err2); return; }
-                            mgr.play(key2, function (e3) { done("play-b", e3 && e3 !== true ? e3 : null); });
+                            if (NM.DCDSoundManager) { mgr.play(key2); done("play-b", null); }
+                            else mgr.play(key2, function (e3) { done("play-b", e3 && e3 !== true ? e3 : null); });
                         });
                     } catch (e) { done("prepare-b-throw", e); }
                     return;
                 }
                 try {
-                    mgr.play(key, function (e2) { done("play-a", e2 && e2 !== true ? e2 : null); });
+                    // DCDSoundManager.play takes exactly one argument (the key); a callback makes the native side throw.
+                    if (NM.DCDSoundManager) { mgr.play(key); done("play-a", null); }
+                    else mgr.play(key, function (e2) { done("play-a", e2 && e2 !== true ? e2 : null); });
                 } catch (e) { done("play-a-throw", e); }
             });
             return "archivo:" + (NM.DCDSoundManager ? "DCDSoundManager" : "RNSound");
@@ -777,7 +780,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `CasaClaim v17\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\naudio: ${nativeProbe().join(" ") || "ningun modulo nativo candidato"}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `CasaClaim v18\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\naudio: ${nativeProbe().join(" ") || "ningun modulo nativo candidato"}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         const fixOn = setting("embedFix") !== false;
