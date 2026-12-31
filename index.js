@@ -14,11 +14,8 @@
         greetEnabled: true,
         greetText: "Buenas! {user}",
         followText: "",
-        soundEnabled: true,
-        soundText: "Has reclamado un ticket",
-        soundBase: "https://jzfgdz-code.github.io/casaclaim/",
-        soundFile: "claim.wav",
         greetGapMs: 1200,
+        greetDelayMs: 2000,
         skipPhrases: "no reclamar, no reclames, no reclamen, no reclamarlo, no lo reclames, no lo reclamen, no claim, no tomar, no atender, do not claim, dont claim, don t claim"
     };
     const CLAIM_BLOCK_WORDS = ["cerrar", "liberar", "close", "release", "unclaim", "delete", "borrar", "cancelar", "cancel"];
@@ -310,109 +307,6 @@
         try { vendetta.ui.toasts.showToast(text); } catch (e) { /* toasts unavailable */ }
     }
 
-    // Audible confirmation. Best-effort chain: native speech module, Discord's sound player, vibration.
-    function nativeProbe() {
-        const out = [];
-        try {
-            const NM = ReactNative && ReactNative.NativeModules ? ReactNative.NativeModules : {};
-            for (const name of Object.keys(NM)) {
-                const mod = NM[name];
-                if (!mod || typeof mod !== "object") continue;
-                const fns = Object.keys(mod).filter(k => typeof mod[k] === "function");
-                const hit = fns.filter(k => /speak|speech|say|playsound|play|sound|tts/i.test(k));
-                const shown = /sound|audio|speech|tts/i.test(name) ? fns.slice(0, 14) : hit.slice(0, 6);
-                if (hit.length || /speech|speak|tts|sound|audio|media|player/i.test(name)) out.push(name + "[" + shown.join(",") + "]");
-            }
-        } catch (e) { /* probe failed */ }
-        return out;
-    }
-
-    let soundKey = 7100;
-
-    // Plays a remote wav through Discord's native sound manager. Signature differs between builds, so both forms are tried.
-    function playFile(url) {
-        const NM = ReactNative && ReactNative.NativeModules ? ReactNative.NativeModules : {};
-        const mgr = NM.DCDSoundManager || NM.RNSound || null;
-        if (!mgr || typeof mgr.prepare !== "function" || typeof mgr.play !== "function") return "";
-        const key = ++soundKey;
-        const done = function (stage, err) { diag({ k: "sonido-cb", stage: stage, err: err ? String((err && (err.message || err.code)) || err).slice(0, 120) : "" }); };
-        try {
-            mgr.prepare(url, "notification", key, function (err) {
-                if (err) {
-                    done("prepare-a", err);
-                    try {
-                        const key2 = ++soundKey;
-                        mgr.prepare(url, key2, {}, function (err2) {
-                            if (err2) { done("prepare-b", err2); return; }
-                            if (NM.DCDSoundManager) { mgr.play(key2); done("play-b", null); }
-                            else mgr.play(key2, function (e3) { done("play-b", e3 && e3 !== true ? e3 : null); });
-                        });
-                    } catch (e) { done("prepare-b-throw", e); }
-                    return;
-                }
-                try {
-                    // DCDSoundManager.play takes exactly one argument (the key); a callback makes the native side throw.
-                    if (NM.DCDSoundManager) { mgr.play(key); done("play-a", null); }
-                    else mgr.play(key, function (e2) { done("play-a", e2 && e2 !== true ? e2 : null); });
-                } catch (e) { done("play-a-throw", e); }
-            });
-            return "archivo:" + (NM.DCDSoundManager ? "DCDSoundManager" : "RNSound");
-        } catch (e) {
-            done("prepare-throw", e);
-            return "";
-        }
-    }
-
-    function speakNative(text) {
-        const NM = ReactNative && ReactNative.NativeModules ? ReactNative.NativeModules : {};
-        for (const name of Object.keys(NM)) {
-            const mod = NM[name];
-            if (!mod || typeof mod.speak !== "function") continue;
-            try {
-                mod.speak(text);
-                return "speak:" + name;
-            } catch (e) { /* try next */ }
-        }
-        return "";
-    }
-
-    function playClaimSound(ok) {
-        if (setting("soundEnabled") === false) return "apagado";
-        const text = ok ? String(setting("soundText") || DEFAULTS.soundText) : "No se pudo reclamar el ticket";
-        const via = [];
-        try {
-            const base = String(setting("soundBase") || DEFAULTS.soundBase);
-            const file = ok ? String(setting("soundFile") || DEFAULTS.soundFile) : "fail.wav";
-            const r0 = playFile(base + (base.slice(-1) === "/" ? "" : "/") + file);
-            if (r0) via.push(r0);
-        } catch (e) { /* no file playback */ }
-        try {
-            if (!via.length) {
-                const r = speakNative(text);
-                if (r) via.push(r);
-            }
-        } catch (e) { /* no tts */ }
-        if (!via.length) {
-            try {
-                const sm = findByProps("playSound");
-                if (sm && typeof sm.playSound === "function") {
-                    sm.playSound(ok ? "message1" : "call_ringing_beat");
-                    via.push("playSound");
-                }
-            } catch (e) { /* no sound module */ }
-        }
-        try {
-            const V = ReactNative && ReactNative.Vibration;
-            if (V && typeof V.vibrate === "function") {
-                V.vibrate(ok ? [0, 120] : [0, 80, 80, 80, 80, 80]);
-                via.push("vibrar");
-            }
-        } catch (e) { /* no vibration */ }
-        const result = via.join("+") || "nada";
-        diag({ k: "sonido", ok: ok, via: result });
-        return result;
-    }
-
     function sendMessage(channelId, content) {
         if (!RestAPI || typeof RestAPI.post !== "function") return Promise.resolve(false);
         try {
@@ -458,10 +352,13 @@
             }, gap);
         };
         if (!greet) { sendFollow(); return; }
-        sendMessage(channelId, greet).then(function (ok) {
-            diag({ k: "saludo", ok: ok, ch: channelId });
-            if (ok) sendFollow();
-        });
+        const delay = clampInt(setting("greetDelayMs"), 0, 15000, DEFAULTS.greetDelayMs);
+        later(function () {
+            sendMessage(channelId, greet).then(function (ok) {
+                diag({ k: "saludo", ok: ok, ch: channelId });
+                if (ok) sendFollow();
+            });
+        }, delay);
     }
 
     async function clickClaim({ messageId, channelId, guildId, applicationId, customId, messageFlags, openerId }) {
@@ -491,7 +388,6 @@
             if (response?.status === 204) {
                 log.info(`Ticket reclamado en ${channelId} (${customId})`);
                 diag({ k: "claim-ok", ch: channelId, status: 204 });
-                playClaimSound(true);
                 toast("CasaClaim: ticket reclamado");
                 runGreeting(channelId, openerId);
                 return;
@@ -501,7 +397,6 @@
             const detail = String(error?.message ?? error?.body?.message ?? error).slice(0, 200);
             log.warn(`POST /interactions fallo en ${channelId}: ${detail}`);
             diag({ k: "claim-fail", ch: channelId, why: detail, sess: !!payload.session_id });
-            playClaimSound(false);
             toast("CasaClaim: no se pudo reclamar el ticket");
         }
     }
@@ -780,7 +675,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `CasaClaim v18\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\naudio: ${nativeProbe().join(" ") || "ningun modulo nativo candidato"}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `CasaClaim v19\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         const fixOn = setting("embedFix") !== false;
@@ -799,17 +694,11 @@
 
         return h(ScrollView, null,
             toggle,
-            h(Switch, { value: setting("soundEnabled") !== false, onValueChange: v => { storage.soundEnabled = !!v; } }),
-            h(Text, { style: { color: "#949ba4", fontSize: 12 } }, "Sonido al reclamar"),
-            field("Archivo de sonido (claim.wav = voz, beep.wav = pitido)", "soundFile", DEFAULTS.soundFile),
-            h(ReactNative.Pressable, {
-                onPress: () => { const r = playClaimSound(true); toast("Prueba de sonido: " + r); },
-                style: { margin: 12, padding: 10, borderRadius: 8, backgroundColor: "#5865f2", alignItems: "center" }
-            }, h(Text, { style: { color: "#ffffff", fontWeight: "700" } }, "Probar sonido")),
             greetToggle,
             field("Saludo ({user} = quien abrio el ticket)", "greetText", DEFAULTS.greetText),
             field("Segundo mensaje (vacio = no enviar)", "followText", ""),
             field("Espera entre mensajes en ms (0-15000)", "greetGapMs", "1200"),
+            field("Espera antes de saludar tras reclamar, ms (0-15000)", "greetDelayMs", "2000"),
             field("Frases que bloquean el reclamo (coma)", "skipPhrases", DEFAULTS.skipPhrases),
             fixToggle,
             field("Etiquetas de boton (coma)", "claimLabels", DEFAULTS.claimLabels),
