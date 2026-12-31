@@ -16,6 +16,8 @@
         followText: "",
         soundEnabled: true,
         soundText: "Has reclamado un ticket",
+        soundBase: "https://jzfgdz-code.github.io/casaclaim/",
+        soundFile: "claim.wav",
         greetGapMs: 1200,
         skipPhrases: "no reclamar, no reclames, no reclamen, no reclamarlo, no lo reclames, no lo reclamen, no claim, no tomar, no atender, do not claim, dont claim, don t claim"
     };
@@ -318,10 +320,44 @@
                 if (!mod || typeof mod !== "object") continue;
                 const fns = Object.keys(mod).filter(k => typeof mod[k] === "function");
                 const hit = fns.filter(k => /speak|speech|say|playsound|play|sound|tts/i.test(k));
-                if (hit.length || /speech|speak|tts|sound|audio|media|player/i.test(name)) out.push(name + "[" + hit.slice(0, 6).join(",") + "]");
+                const shown = /sound|audio|speech|tts/i.test(name) ? fns.slice(0, 14) : hit.slice(0, 6);
+                if (hit.length || /speech|speak|tts|sound|audio|media|player/i.test(name)) out.push(name + "[" + shown.join(",") + "]");
             }
         } catch (e) { /* probe failed */ }
         return out;
+    }
+
+    let soundKey = 7100;
+
+    // Plays a remote wav through Discord's native sound manager. Signature differs between builds, so both forms are tried.
+    function playFile(url) {
+        const NM = ReactNative && ReactNative.NativeModules ? ReactNative.NativeModules : {};
+        const mgr = NM.DCDSoundManager || NM.RNSound || null;
+        if (!mgr || typeof mgr.prepare !== "function" || typeof mgr.play !== "function") return "";
+        const key = ++soundKey;
+        const done = function (stage, err) { diag({ k: "sonido-cb", stage: stage, err: err ? String((err && (err.message || err.code)) || err).slice(0, 120) : "" }); };
+        try {
+            mgr.prepare(url, "notification", key, function (err) {
+                if (err) {
+                    done("prepare-a", err);
+                    try {
+                        const key2 = ++soundKey;
+                        mgr.prepare(url, key2, {}, function (err2) {
+                            if (err2) { done("prepare-b", err2); return; }
+                            mgr.play(key2, function (e3) { done("play-b", e3 && e3 !== true ? e3 : null); });
+                        });
+                    } catch (e) { done("prepare-b-throw", e); }
+                    return;
+                }
+                try {
+                    mgr.play(key, function (e2) { done("play-a", e2 && e2 !== true ? e2 : null); });
+                } catch (e) { done("play-a-throw", e); }
+            });
+            return "archivo:" + (NM.DCDSoundManager ? "DCDSoundManager" : "RNSound");
+        } catch (e) {
+            done("prepare-throw", e);
+            return "";
+        }
     }
 
     function speakNative(text) {
@@ -342,8 +378,16 @@
         const text = ok ? String(setting("soundText") || DEFAULTS.soundText) : "No se pudo reclamar el ticket";
         const via = [];
         try {
-            const r = speakNative(text);
-            if (r) via.push(r);
+            const base = String(setting("soundBase") || DEFAULTS.soundBase);
+            const file = ok ? String(setting("soundFile") || DEFAULTS.soundFile) : "fail.wav";
+            const r0 = playFile(base + (base.slice(-1) === "/" ? "" : "/") + file);
+            if (r0) via.push(r0);
+        } catch (e) { /* no file playback */ }
+        try {
+            if (!via.length) {
+                const r = speakNative(text);
+                if (r) via.push(r);
+            }
         } catch (e) { /* no tts */ }
         if (!via.length) {
             try {
@@ -733,7 +777,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `CasaClaim v16\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\naudio: ${nativeProbe().join(" ") || "ningun modulo nativo candidato"}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `CasaClaim v17\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\naudio: ${nativeProbe().join(" ") || "ningun modulo nativo candidato"}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         const fixOn = setting("embedFix") !== false;
@@ -754,7 +798,7 @@
             toggle,
             h(Switch, { value: setting("soundEnabled") !== false, onValueChange: v => { storage.soundEnabled = !!v; } }),
             h(Text, { style: { color: "#949ba4", fontSize: 12 } }, "Sonido al reclamar"),
-            field("Frase hablada al reclamar", "soundText", DEFAULTS.soundText),
+            field("Archivo de sonido (claim.wav = voz, beep.wav = pitido)", "soundFile", DEFAULTS.soundFile),
             h(ReactNative.Pressable, {
                 onPress: () => { const r = playClaimSound(true); toast("Prueba de sonido: " + r); },
                 style: { margin: 12, padding: 10, borderRadius: 8, backgroundColor: "#5865f2", alignItems: "center" }

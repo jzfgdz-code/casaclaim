@@ -3,6 +3,6 @@
   "description": "Auto-reclama tickets pulsando el boton Reclamar (port movil de CasaAuto, solo reclamo).",
   "authors": [{ "name": "killywilly" }],
   "main": "index.js",
-  "hash": "4c1544b8040f738b64319d3cd790bf95a09749fd1c769b3a4922e3f85fcbb3c7",
+  "hash": "7fb952a946f1f233fec0fea44baa37e38b73b6ce9be9a153ea36082965b32db1",
   "vendetta": { "icon": "ic_message_edit" }
 }
