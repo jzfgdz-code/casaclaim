@@ -90,10 +90,11 @@
     const ticketInfo = new Map();
     const panel = new Map();
     const guideListeners = new Set();
-    const guideState = { loading: false, error: "", at: 0 };
+    const guideState = { loading: false, error: "", at: 0, progress: "" };
+    let notifyPending = false;
     let SelectedChannelStore = null;
     let Clipboard = null;
-    const GUIDE_STOP = " para porque tengo quiero necesito ayuda hola gracias buenas favor pero como esto esta este tiene puedo puede estoy algo cuando donde ";
+    const STOP = new Set(("que los las una uno unos unas del con por para como pero mas muy sin sobre este esta esto estos estas ese esa eso hay han son fue ser era ver hola buenas buenos gracias favor tengo tiene tienen quiero puedo puede pueden necesito ayuda cuando donde porque tambien solo todo toda todos todas cada algo algun alguna nada ahora aqui alli estoy estan estaba hacer hace hizo dice dije desde hasta entre otro otra otros otras mismo misma mis tus sus nos les ticket tickets jugador jugadores staff servidor").split(" "));
     const stats = { events: 0, comps: 0, disabled: 0, scrubbed: 0, started: Date.now() };
     function diag(entry) {
         try {
@@ -489,6 +490,10 @@
         const mine = run;
         // Only the newest loaded instance acts, in case an older one is still subscribed after a reinstall.
         if (!mine || G.__casaClaimRun !== mine) return;
+        if (action && ticketInfo.has(String(action.channelId ?? (action.message && action.message.channel_id) ?? "")) && !notifyPending) {
+            notifyPending = true;
+            later(function () { notifyPending = false; notifyGuides(); }, 600);
+        }
         try { Promise.resolve(handleMessage(action)).catch(err => log.error("handleMessage", err)); }
         catch (error) { log.error("handleMessage", error); }
     }
@@ -529,15 +534,29 @@
         return (clean || "Guia").slice(0, 70);
     }
 
+    function sleep(ms) {
+        return new Promise(function (resolve) { setTimeout(resolve, ms); });
+    }
+
+    async function restGetRetry(url) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+                return await RestAPI.get({ url, timeout: 10000, rejectWithError: true });
+            } catch (error) {
+                const status = error && error.status;
+                const wait = status === 429 ? Math.min(8000, Math.ceil(((error.body && error.body.retry_after) || 1) * 1000) + 100) : 0;
+                if (!wait || attempt === 2) throw error;
+                await sleep(wait);
+            }
+        }
+        return null;
+    }
+
     async function fetchMessageGuides(id) {
         const out = [];
         let before = "";
         for (let page = 0; page < 5; page++) {
-            const res = await RestAPI.get({
-                url: "/channels/" + id + "/messages?limit=100" + (before ? "&before=" + before : ""),
-                timeout: 8000,
-                rejectWithError: true
-            });
+            const res = await restGetRetry("/channels/" + id + "/messages?limit=100" + (before ? "&before=" + before : ""));
             const list = res && Array.isArray(res.body) ? res.body : [];
             for (const m of list) {
                 const text = guideTextOf(m);
@@ -549,24 +568,52 @@
         return out.reverse();
     }
 
+    // Every message of one forum post, oldest first (a long guide can span several messages).
+    async function fetchThreadText(threadId, firstMessage) {
+        const parts = [];
+        let before = "";
+        try {
+            for (let page = 0; page < 3; page++) {
+                const res = await restGetRetry("/channels/" + threadId + "/messages?limit=100" + (before ? "&before=" + before : ""));
+                const list = res && Array.isArray(res.body) ? res.body : [];
+                for (const m of list) {
+                    const t = guideTextOf(m);
+                    if (t) parts.push(t);
+                }
+                if (list.length < 100) break;
+                before = list[list.length - 1].id;
+            }
+        } catch (error) {
+            parts.length = 0;
+        }
+        if (!parts.length) {
+            const t = firstMessage ? guideTextOf(firstMessage) : "";
+            return t;
+        }
+        return parts.reverse().join("\n\n").slice(0, 20000);
+    }
+
     async function fetchForumGuides(id) {
-        const out = [];
+        const threads = [];
+        const firstById = {};
         for (let page = 0; page < 4; page++) {
-            const res = await RestAPI.get({
-                url: "/channels/" + id + "/threads/search?sort_by=creation_time&sort_order=desc&limit=25&offset=" + (page * 25),
-                timeout: 8000,
-                rejectWithError: true
-            });
+            const res = await restGetRetry("/channels/" + id + "/threads/search?sort_by=creation_time&sort_order=desc&limit=25&offset=" + (page * 25));
             const body = res && res.body ? res.body : null;
             if (!body) break;
-            const threads = Array.isArray(body.threads) ? body.threads : [];
+            const found = Array.isArray(body.threads) ? body.threads : [];
             const firsts = Array.isArray(body.first_messages) ? body.first_messages : [];
-            for (const t of threads) {
-                const m = firsts.find(x => x && String(x.channel_id) === String(t.id));
-                const text = m ? guideTextOf(m) : "";
-                if (text) out.push({ id: String(t.id), title: String(t.name || guideTitleOf(text)).slice(0, 70), text });
-            }
-            if (!body.has_more || !threads.length) break;
+            for (const m of firsts) { if (m) firstById[String(m.channel_id)] = m; }
+            for (const t of found) threads.push(t);
+            if (!body.has_more || !found.length) break;
+        }
+        const out = [];
+        for (let i = 0; i < threads.length; i++) {
+            const t = threads[i];
+            guideState.progress = (i + 1) + "/" + threads.length;
+            notifyGuides();
+            const text = await fetchThreadText(t.id, firstById[String(t.id)]);
+            if (text) out.push({ id: String(t.id), title: String(t.name || guideTitleOf(text)).slice(0, 70), text });
+            if (i < threads.length - 1) await sleep(250);
         }
         return out;
     }
@@ -595,7 +642,7 @@
                     list = await fetchForumGuides(id);
                 }
             }
-            storage.guides = list.slice(0, 250);
+            storage.guides = list.slice(0, 120);
             storage.guidesAt = Date.now();
             diag({ k: "guias", n: list.length, forum });
         } catch (error) {
@@ -603,30 +650,144 @@
             diag({ k: "guias-error", why: guideState.error });
         }
         guideState.loading = false;
+        guideState.progress = "";
         guideState.at = Date.now();
         notifyGuides();
     }
 
-    function guideWords(text) {
-        return normalize(text).split(" ").filter(w => w.length >= 4 && GUIDE_STOP.indexOf(" " + w + " ") < 0);
+    // ---- Local retrieval over the guides: chunks + TF-IDF on lightly stemmed Spanish words. No network, no AI service.
+    const SUFFIXES = ["aciones", "iciones", "amiento", "imiento", "mente", "ciones", "adores", "cion", "adora", "ador", "ando", "iendo", "ados", "adas", "idos", "idas", "ado", "ada", "ido", "ida", "ar", "er", "ir", "es", "s"];
+
+    function stemWord(w) {
+        for (const suf of SUFFIXES) {
+            const min = suf.length <= 2 ? 3 : 4;
+            if (w.length - suf.length >= min && w.endsWith(suf)) return w.slice(0, w.length - suf.length);
+        }
+        return w;
     }
 
-    function suggestGuides(guides, reason) {
-        const words = Array.from(new Set(guideWords(reason)));
-        if (!words.length) return [];
-        const scored = [];
-        for (const g of guides) {
-            const title = " " + normalize(g.title) + " ";
-            const body = " " + normalize(g.text) + " ";
-            let score = 0;
-            for (const w of words) {
-                if (title.indexOf(" " + w) >= 0) score += 3;
-                else if (body.indexOf(" " + w) >= 0) score += 1;
+    function tokenStems(text) {
+        return normalize(text).split(" ").filter(w => w.length >= 3 && !STOP.has(w)).map(stemWord).filter(w => w.length >= 3);
+    }
+
+    function splitLong(p) {
+        const pieces = [];
+        let cur = "";
+        for (const line of String(p).split("\n")) {
+            let l = line;
+            while (l.length > 800) {
+                if (cur) { pieces.push(cur); cur = ""; }
+                pieces.push(l.slice(0, 800));
+                l = l.slice(800);
             }
-            if (score > 0) scored.push({ g, score });
+            if (cur && (cur + "\n" + l).length > 800) { pieces.push(cur); cur = l; }
+            else cur = cur ? cur + "\n" + l : l;
         }
-        scored.sort((x, y) => y.score - x.score);
-        return scored.slice(0, 5).map(x => x.g);
+        if (cur) pieces.push(cur);
+        return pieces;
+    }
+
+    function chunkGuide(text) {
+        const paras = String(text).split("\n\n").map(p => p.trim()).filter(Boolean);
+        const out = [];
+        let cur = "";
+        const flush = () => { if (cur.trim()) out.push(cur.trim()); cur = ""; };
+        for (const p of paras) {
+            for (const piece of (p.length > 900 ? splitLong(p) : [p])) {
+                if (cur && (cur + "\n\n" + piece).length > 700) flush();
+                cur = cur ? cur + "\n\n" + piece : piece;
+                if (cur.length >= 400) flush();
+            }
+        }
+        flush();
+        return out.length ? out : [String(text).slice(0, 900)];
+    }
+
+    let guideIndex = null;
+    let solveCache = { key: "", result: [] };
+
+    function getIndex(guides) {
+        const stamp = (storage.guidesAt || 0) + ":" + guides.length;
+        if (guideIndex && guideIndex.stamp === stamp) return guideIndex;
+        const chunks = [];
+        const df = new Map();
+        for (const g of guides) {
+            if (normalize(g.title).indexOf("guias indice") === 0) continue;
+            const titleStems = new Set(tokenStems(g.title));
+            for (const text of chunkGuide(g.text)) {
+                const tf = new Map();
+                const terms = tokenStems(text);
+                for (const t of terms) tf.set(t, (tf.get(t) || 0) + 1);
+                for (const t of new Set(terms)) df.set(t, (df.get(t) || 0) + 1);
+                chunks.push({ gid: g.id, title: g.title, text, tf, len: terms.length, titleStems });
+            }
+        }
+        guideIndex = { stamp, chunks, df, N: chunks.length };
+        solveCache = { key: "", result: [] };
+        return guideIndex;
+    }
+
+    // Ranks guides against a ticket. Returns up to 3 { g, chunk, cov, label } with the best matching fragment of each guide.
+    function solve(guides, queryText) {
+        const key = (storage.guidesAt || 0) + "|" + guides.length + "|" + queryText;
+        if (solveCache.key === key) return solveCache.result;
+        const idx = getIndex(guides);
+        const known = Array.from(new Set(tokenStems(queryText))).filter(t => idx.df.has(t));
+        let result = [];
+        if (known.length && idx.N) {
+            const idf = t => Math.log(1 + idx.N / (1 + (idx.df.get(t) || 0)));
+            let total = 0;
+            for (const t of known) total += idf(t);
+            const bestByGuide = new Map();
+            for (const c of idx.chunks) {
+                let score = 0;
+                let matched = 0;
+                let hits = 0;
+                for (const t of known) {
+                    const tfv = c.tf.get(t) || 0;
+                    const inTitle = c.titleStems.has(t);
+                    if (!tfv && !inTitle) continue;
+                    hits++;
+                    matched += idf(t);
+                    score += idf(t) * ((tfv ? 1 + Math.log(tfv) : 0) + (inTitle ? 1.5 : 0));
+                }
+                if (!hits) continue;
+                score = score / Math.pow(c.len + 10, 0.25);
+                const cur = bestByGuide.get(c.gid);
+                if (!cur || score > cur.score) bestByGuide.set(c.gid, { c, score, cov: matched / total, hits });
+            }
+            const ranked = Array.from(bestByGuide.values())
+                .filter(x => x.cov >= 0.2 && (x.hits >= 2 || known.length === 1))
+                .sort((x, y) => y.score - x.score)
+                .slice(0, 3);
+            result = ranked.map(x => {
+                const g = guides.find(gg => gg.id === x.c.gid);
+                return { g, chunk: x.c.text, cov: x.cov, label: x.cov >= 0.6 ? "alta" : (x.cov >= 0.35 ? "media" : "baja") };
+            }).filter(x => x.g);
+        }
+        solveCache = { key, result };
+        return result;
+    }
+
+    // Text of the ticket opener's recent messages, used as part of the query.
+    function recentHumanText(chId, openerId) {
+        try {
+            const col = MessageStore && MessageStore.getMessages ? MessageStore.getMessages(chId) : null;
+            let arr = [];
+            if (col) arr = typeof col.toArray === "function" ? col.toArray() : (Array.isArray(col._array) ? col._array : (Array.isArray(col.array) ? col.array : []));
+            const me = UserStore && UserStore.getCurrentUser ? UserStore.getCurrentUser() : null;
+            const meId = me && me.id ? String(me.id) : "";
+            const texts = [];
+            for (const m of arr.slice(-25)) {
+                if (!m || !m.author || m.author.bot) continue;
+                if (meId && String(m.author.id) === meId) continue;
+                if (openerId && String(m.author.id) !== String(openerId)) continue;
+                if (typeof m.content === "string" && m.content.trim()) texts.push(m.content);
+            }
+            return texts.join(" ");
+        } catch (e) {
+            return "";
+        }
     }
 
     function rememberTicket(channelId, message, channel, botId) {
@@ -700,10 +861,10 @@
             const chId = String(SelectedChannelStore && SelectedChannelStore.getChannelId ? (SelectedChannelStore.getChannelId() || "") : "");
             const guides = Array.isArray(storage.guides) ? storage.guides : [];
             const info = ticketInfo.get(chId) || null;
-            const suggested = info ? suggestGuides(guides, info.reason) : [];
-            if (!panel.has(chId)) panel.set(chId, { open: !!info && setting("guideAutoOpen") !== false, sel: null, armed: false, q: "" });
+            const sols = info && guides.length ? solve(guides, info.reason + " " + recentHumanText(chId, info.openerId)) : [];
+            if (!panel.has(chId)) panel.set(chId, { open: !!info && setting("guideAutoOpen") !== false, sel: null, chunk: null, full: false, armed: false, q: "" });
             const st = panel.get(chId);
-            pills.push(pill("guides", "Guias" + (suggested.length ? " (" + suggested.length + ")" : ""), "#5865f2", () => {
+            pills.push(pill("guides", "Guias" + (sols.length ? " (" + sols.length + ")" : ""), "#5865f2", () => {
                 st.open = !st.open;
                 if (st.open && !guides.length && !guideState.loading) loadGuides(true);
                 rerender();
@@ -718,7 +879,8 @@
                 let body;
 
                 if (sel) {
-                    const text = fillGuide(sel.text, info);
+                    const showChunk = !!st.chunk && !st.full;
+                    const text = fillGuide(showChunk ? st.chunk : sel.text, info);
                     const doSend = () => {
                         if (!st.armed) {
                             st.armed = true;
@@ -729,42 +891,53 @@
                         st.armed = false;
                         rerender();
                         sendChunks(chId, splitForDiscord(text, 1900), 0, ok => {
-                            toast(ok ? "Guia enviada" : "No se pudo enviar la guia");
-                            diag({ k: "guia-enviada", ok, ch: chId, id: sel.id });
+                            toast(ok ? "Texto enviado" : "No se pudo enviar el texto");
+                            diag({ k: "guia-enviada", ok, ch: chId, id: sel.id, parte: showChunk ? "fragmento" : "completa" });
                         });
                     };
                     const doCopy = () => {
-                        try { Clipboard.setString(text); toast("Guia copiada"); } catch (e) { toast("No se pudo copiar"); }
+                        try { Clipboard.setString(text); toast("Texto copiado"); } catch (e) { toast("No se pudo copiar"); }
                     };
-                    const actions = [
-                        small("back", "Volver", "#4e5058", () => { st.sel = null; st.armed = false; rerender(); }),
-                        small("send", st.armed ? "Confirmar envio" : "Enviar", st.armed ? "#ed4245" : "#3ba55d", doSend)
-                    ];
-                    if (Clipboard && typeof Clipboard.setString === "function") actions.splice(1, 0, small("copy", "Copiar", "#4e5058", doCopy));
+                    const actions = [small("back", "Volver", "#4e5058", () => { st.sel = null; st.chunk = null; st.full = false; st.armed = false; rerender(); })];
+                    if (st.chunk) actions.push(small("toggle", st.full ? "Ver fragmento" : "Guia completa", "#4e5058", () => { st.full = !st.full; st.armed = false; rerender(); }));
+                    if (Clipboard && typeof Clipboard.setString === "function") actions.push(small("copy", "Copiar", "#4e5058", doCopy));
+                    actions.push(small("send", st.armed ? "Confirmar envio" : "Enviar", st.armed ? "#ed4245" : "#3ba55d", doSend));
                     body = h(View, null,
-                        h(Text, { style: { color: "#ffffff", fontSize: 14, fontWeight: "700", marginBottom: 6 } }, sel.title),
-                        h(ScrollView, { style: { maxHeight: 200 }, nestedScrollEnabled: true },
+                        h(Text, { style: { color: "#ffffff", fontSize: 14, fontWeight: "700" } }, sel.title),
+                        h(Text, { style: { color: "#949ba4", fontSize: 11, fontWeight: "700", marginVertical: 4 } }, showChunk ? "FRAGMENTO RELEVANTE" : "GUIA COMPLETA"),
+                        h(ScrollView, { style: { maxHeight: 220 }, nestedScrollEnabled: true },
                             h(Text, { selectable: true, style: { color: "#dbdee1", fontSize: 13 } }, text)),
-                        h(View, { style: { flexDirection: "row", justifyContent: "flex-end", marginTop: 8 } }, actions)
+                        h(View, { style: { flexDirection: "row", justifyContent: "flex-end", marginTop: 8, flexWrap: "wrap" } }, actions)
                     );
                 } else {
                     const q = normalize(st.q);
                     const match = g => !q || normalize(g.title + " " + g.text).indexOf(q) >= 0;
-                    const sugIds = new Set(suggested.map(g => g.id));
-                    const sug = suggested.filter(match);
-                    const others = guides.filter(g => !sugIds.has(g.id) && match(g));
+                    const solIds = new Set(sols.map(x => x.g.id));
+                    const others = guides.filter(g => !solIds.has(g.id) && match(g));
+                    const label = text => h(Text, { key: "l-" + text, style: { color: "#949ba4", fontSize: 11, fontWeight: "700", marginVertical: 4 } }, text);
                     const rowFor = g => h(Pressable, {
                         key: g.id,
-                        onPress: () => { st.sel = g.id; st.armed = false; rerender(); },
+                        onPress: () => { st.sel = g.id; st.chunk = null; st.full = true; st.armed = false; rerender(); },
                         style: { paddingVertical: 8, paddingHorizontal: 10, borderRadius: 8, backgroundColor: "#383a40", marginBottom: 4 }
                     }, h(Text, { style: { color: "#ffffff", fontSize: 13 } }, g.title));
-                    const label = text => h(Text, { key: "l-" + text, style: { color: "#949ba4", fontSize: 11, fontWeight: "700", marginVertical: 4 } }, text);
+                    const solRow = x => h(Pressable, {
+                        key: "s-" + x.g.id,
+                        onPress: () => { st.sel = x.g.id; st.chunk = x.chunk; st.full = false; st.armed = false; rerender(); },
+                        style: { paddingVertical: 8, paddingHorizontal: 10, borderRadius: 8, backgroundColor: "#404eed", marginBottom: 4 }
+                    },
+                        h(Text, { style: { color: "#ffffff", fontSize: 13, fontWeight: "700" } }, x.g.title + "  (coincidencia " + x.label + ")"),
+                        h(Text, { numberOfLines: 3, style: { color: "#e3e5e8", fontSize: 12, marginTop: 2 } }, x.chunk.replace(/\s+/g, " ").slice(0, 260)));
                     const items = [];
-                    if (guideState.loading) items.push(label("Cargando guias..."));
+                    if (guideState.loading) items.push(label("Cargando guias" + (guideState.progress ? " (" + guideState.progress + ")" : "") + "..."));
                     if (guideState.error) items.push(h(Text, { key: "err", style: { color: "#f23f42", fontSize: 12, marginVertical: 4 } }, "Error: " + guideState.error));
                     if (!guides.length && !guideState.loading && !guideState.error) items.push(label("No hay guias cargadas. Pulsa Actualizar."));
-                    if (sug.length) { items.push(label("SUGERIDAS PARA ESTE TICKET")); for (const g of sug) items.push(rowFor(g)); }
-                    if (others.length) { items.push(label(sug.length ? "TODAS" : "GUIAS")); for (const g of others) items.push(rowFor(g)); }
+                    if (info && guides.length) {
+                        items.push(label("POSIBLES SOLUCIONES SEGUN EL TICKET"));
+                        if (sols.length) for (const x of sols) items.push(solRow(x));
+                        else items.push(h(Text, { key: "nosol", style: { color: "#b5bac1", fontSize: 12, marginBottom: 4 } }, "Sin coincidencia clara con las guias. Busca abajo."));
+                    }
+                    if (others.length) items.push(label(sols.length ? "TODAS LAS GUIAS" : "GUIAS"));
+                    for (const g of others) items.push(rowFor(g));
                     body = h(View, null,
                         h(View, { style: { flexDirection: "row", alignItems: "center", marginBottom: 6 } },
                             h(TextInput, {
@@ -777,7 +950,7 @@
                             small("refresh", "Actualizar", "#4e5058", () => { loadGuides(true); }),
                             small("close", "Cerrar", "#4e5058", () => { st.open = false; rerender(); })
                         ),
-                        h(ScrollView, { style: { maxHeight: 260 }, nestedScrollEnabled: true }, items)
+                        h(ScrollView, { style: { maxHeight: 300 }, nestedScrollEnabled: true }, items)
                     );
                 }
                 panelEl = h(View, { style: { marginHorizontal: 12, marginBottom: 6, padding: 8, borderRadius: 12, backgroundColor: "#2b2d31" } }, body);
@@ -949,7 +1122,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `CasaClaim v13\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()} | guias: ${Array.isArray(storage.guides) ? storage.guides.length : 0}${guideState.error ? " ERROR " + guideState.error : ""}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `CasaClaim v14\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()} | guias: ${Array.isArray(storage.guides) ? storage.guides.length : 0}${guideState.error ? " ERROR " + guideState.error : ""}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         const fixOn = setting("embedFix") !== false;
@@ -987,7 +1160,7 @@
             h(Pressable, { key: "refresh-guides", onPress: () => { loadGuides(true); }, style: { margin: 12, padding: 10, borderRadius: 10, backgroundColor: "#5865f2", alignItems: "center" } },
                 h(Text, { style: { color: "#ffffff", fontWeight: "700" } }, "Actualizar guias ahora")),
             h(Text, { key: "guides-status", style: { color: "#888888", fontSize: 12, paddingHorizontal: 12 } },
-                "Guias cargadas: " + (Array.isArray(storage.guides) ? storage.guides.length : 0) + (guideState.loading ? " (cargando...)" : "") + (guideState.error ? " | error: " + guideState.error : "")),
+                "Guias cargadas: " + (Array.isArray(storage.guides) ? storage.guides.length : 0) + (guideState.loading ? " (cargando " + guideState.progress + ")" : "") + (guideState.error ? " | error: " + guideState.error : "")),
             fixToggle,
             field("Etiquetas de boton (coma)", "claimLabels", DEFAULTS.claimLabels),
             field("Prefijo del canal", "claimPrefix", "ticket-"),
