@@ -14,10 +14,13 @@
         greetEnabled: true,
         greetText: "Hola {user}",
         followText: "En que te puedo ayudar?",
-        greetGapMs: 1200
+        greetGapMs: 1200,
+        guidesEnabled: true,
+        guideAutoOpen: true,
+        guideChannelId: "1582177228270080052",
+        skipPhrases: "no reclamar, no reclames, no reclamen, no reclamarlo, no lo reclames, no lo reclamen, no claim, no tomar, no atender, do not claim, dont claim, don t claim"
     };
     const CLAIM_BLOCK_WORDS = ["cerrar", "liberar", "close", "release", "unclaim", "delete", "borrar", "cancelar", "cancel"];
-    const CLAIM_SKIP_PHRASES = ["no reclamar", "no claim", "no reclamar por favor"];
     const STAFF_ROLE_PATTERN = /(^| )(helper|helpers|staff|team|mod|mods|moderador|moderadora|moderadores|moderator|moderators|admin|admins|administrador|administradora|administradores|adminstradores|administrator|administrators|owner|owners|dueno|duena|duenos|duenas|soporte|support|manager|managers|coordinador|coordinadora|coordinadores|coord|supervisor|supervisora|supervisores|dev|devs|desarrollador|desarrolladora|desarrolladores|developer|developers|fundador|fundadora|fundadores|founder|founders|ceo|sysadmin|sys admin|jr mod|jr moderator|jr admin|jr helper|trial|encargado|encargada|encargados|responsable|responsables|ayudante|ayudantes|staff of the week)( |$)/;
 
     const MAX_SEEN = 500;
@@ -83,6 +86,14 @@
     const mountListeners = new Set();
     const notifyMount = () => { for (const fn of mountListeners) { try { fn(); } catch (e) { /* unmounted */ } } };
     // In-memory counters (reset on reload) plus a persisted ring of the last 25 claim decisions.
+    // ---- Staff guides: read from a channel, suggest them in ticket chats, send on tap ----
+    const ticketInfo = new Map();
+    const panel = new Map();
+    const guideListeners = new Set();
+    const guideState = { loading: false, error: "", at: 0 };
+    let SelectedChannelStore = null;
+    let Clipboard = null;
+    const GUIDE_STOP = " para porque tengo quiero necesito ayuda hola gracias buenas favor pero como esto esta este tiene puedo puede estoy algo cuando donde ";
     const stats = { events: 0, comps: 0, disabled: 0, scrubbed: 0, started: Date.now() };
     function diag(entry) {
         try {
@@ -93,6 +104,9 @@
     }
     const timers = new Set();
     const seen = new Set();
+    const pending = new Set();
+    const greeted = new Set();
+    const G = typeof globalThis !== "undefined" ? globalThis : {};
     const guildCache = new Map();
     const memberCache = new Map();
 
@@ -183,12 +197,12 @@
 
     function skipReasonForText(message, channel) {
         const zones = collectTicketZones(message, channel);
-        for (const phrase of CLAIM_SKIP_PHRASES) {
-            const wanted = normalize(phrase);
+        const phrases = String(setting("skipPhrases") ?? DEFAULTS.skipPhrases).split(",").map(normalize).filter(Boolean);
+        for (const wanted of phrases) {
             for (const item of zones) {
                 const text = normalize(item.text);
                 const idx = text.indexOf(wanted);
-                if (idx >= 0) return { reason: "frase:" + phrase, zone: item.zone };
+                if (idx >= 0) return { reason: "frase:" + wanted, zone: item.zone };
             }
         }
         for (const item of zones) {
@@ -330,6 +344,12 @@
             diag({ k: "saludo-omitido", why: "no se encontro quien abrio el ticket", ch: channelId });
             return;
         }
+        if (greeted.has(channelId)) {
+            diag({ k: "saludo-omitido", why: "ya saludado en este canal", ch: channelId });
+            return;
+        }
+        greeted.add(channelId);
+        later(function () { greeted.delete(channelId); }, 600000);
         const greet = String(setting("greetText") || DEFAULTS.greetText).split("{user}").join("<@" + openerId + ">").trim();
         const follow = String(setting("followText") || DEFAULTS.followText).trim();
         const sendFollow = function () {
@@ -422,11 +442,23 @@
         });
         if (!button) return;
         if (!ticket) return;
+        if (!ticketInfo.has(channelId)) rememberTicket(channelId, message, channel, message.author && message.author.id ? message.author.id : (message.author_id ?? null));
 
         const stored = MessageStore?.getMessage?.(channelId, message.id);
         const botId = message.author?.id ?? message.author_id ?? stored?.author?.id;
         const guildId = action.guildId ?? message.guild_id ?? message.guildId ?? channel.guild_id ?? channel.guildId;
-        const skipReason = await shouldSkipTicket({ message, channel, guildId, botId });
+        // MESSAGE_CREATE and MESSAGE_UPDATE often arrive back to back for the same ticket message.
+        // Without this guard both pass the seen-check before either reaches seen.add, and claim + greeting run twice.
+        if (pending.has(key)) return;
+        pending.add(key);
+        let skipReason = null;
+        try {
+            skipReason = await shouldSkipTicket({ message, channel, guildId, botId });
+        } catch (error) {
+            log.warn("shouldSkipTicket fallo", error);
+        }
+        pending.delete(key);
+        if (seen.has(key)) return;
         if (skipReason) {
             log.info(`skip ${channel.name}: ${skipReason.reason} (${skipReason.zone})`);
             diag({ k: "skip", ch: channel.name ?? null, why: skipReason.reason, zone: skipReason.zone });
@@ -455,7 +487,8 @@
 
     function onMessage(action) {
         const mine = run;
-        if (!mine) return;
+        // Only the newest loaded instance acts, in case an older one is still subscribed after a reinstall.
+        if (!mine || G.__casaClaimRun !== mine) return;
         try { Promise.resolve(handleMessage(action)).catch(err => log.error("handleMessage", err)); }
         catch (error) { log.error("handleMessage", error); }
     }
@@ -468,25 +501,292 @@
     }
 
     // Chat button. [components: ChannelHeader, ChannelMessages | source: /eval check on user's build 2026-12-29 | verified live: render not yet seen]
+    function notifyGuides() {
+        for (const fn of guideListeners) { try { fn(); } catch (e) { /* unmounted */ } }
+    }
+
+    function guideTextOf(message) {
+        const parts = [];
+        if (message && typeof message.content === "string" && message.content.trim()) parts.push(message.content.trim());
+        const embeds = message && Array.isArray(message.embeds) ? message.embeds : [];
+        for (const e of embeds) {
+            if (!e) continue;
+            if (e.title) parts.push(String(e.title));
+            if (e.description) parts.push(String(e.description));
+            for (const f of Array.isArray(e.fields) ? e.fields : []) {
+                const n = (f && (f.name ?? f.rawName)) ?? "";
+                const v = (f && (f.value ?? f.rawValue)) ?? "";
+                if (n || v) parts.push(String(n) + "\n" + String(v));
+            }
+        }
+        return parts.join("\n\n").trim().slice(0, 4000);
+    }
+
+    function guideTitleOf(text) {
+        const lines = String(text).split("\n").map(l => l.trim()).filter(Boolean);
+        const first = lines.length ? lines[0] : "Guia";
+        const clean = first.replace(/^[#>*_\s-]+/, "").replace(/[*_`~]+/g, "").trim();
+        return (clean || "Guia").slice(0, 70);
+    }
+
+    async function fetchMessageGuides(id) {
+        const out = [];
+        let before = "";
+        for (let page = 0; page < 5; page++) {
+            const res = await RestAPI.get({
+                url: "/channels/" + id + "/messages?limit=100" + (before ? "&before=" + before : ""),
+                timeout: 8000,
+                rejectWithError: true
+            });
+            const list = res && Array.isArray(res.body) ? res.body : [];
+            for (const m of list) {
+                const text = guideTextOf(m);
+                if (text) out.push({ id: String(m.id), title: guideTitleOf(text), text });
+            }
+            if (list.length < 100) break;
+            before = list[list.length - 1].id;
+        }
+        return out.reverse();
+    }
+
+    async function fetchForumGuides(id) {
+        const out = [];
+        for (let page = 0; page < 4; page++) {
+            const res = await RestAPI.get({
+                url: "/channels/" + id + "/threads/search?sort_by=creation_time&sort_order=desc&limit=25&offset=" + (page * 25),
+                timeout: 8000,
+                rejectWithError: true
+            });
+            const body = res && res.body ? res.body : null;
+            if (!body) break;
+            const threads = Array.isArray(body.threads) ? body.threads : [];
+            const firsts = Array.isArray(body.first_messages) ? body.first_messages : [];
+            for (const t of threads) {
+                const m = firsts.find(x => x && String(x.channel_id) === String(t.id));
+                const text = m ? guideTextOf(m) : "";
+                if (text) out.push({ id: String(t.id), title: String(t.name || guideTitleOf(text)).slice(0, 70), text });
+            }
+            if (!body.has_more || !threads.length) break;
+        }
+        return out;
+    }
+
+    async function loadGuides(force) {
+        if (guideState.loading) return;
+        const have = Array.isArray(storage.guides) ? storage.guides.length : 0;
+        if (!force && have && Date.now() - (storage.guidesAt || 0) < 6 * 3600 * 1000) return;
+        const id = String(setting("guideChannelId") || "").trim();
+        if (!id) { guideState.error = "falta el ID del canal de guias"; notifyGuides(); return; }
+        if (!RestAPI || typeof RestAPI.get !== "function") { guideState.error = "RestAPI no disponible"; notifyGuides(); return; }
+        guideState.loading = true;
+        guideState.error = "";
+        notifyGuides();
+        try {
+            const ch = ChannelStore && ChannelStore.getChannel ? ChannelStore.getChannel(id) : null;
+            const forum = !!ch && (ch.type === 15 || ch.type === 16);
+            let list = [];
+            if (forum) {
+                list = await fetchForumGuides(id);
+            } else {
+                try {
+                    list = await fetchMessageGuides(id);
+                } catch (error) {
+                    // A forum channel has no message list: fall back to its posts.
+                    list = await fetchForumGuides(id);
+                }
+            }
+            storage.guides = list.slice(0, 250);
+            storage.guidesAt = Date.now();
+            diag({ k: "guias", n: list.length, forum });
+        } catch (error) {
+            guideState.error = String((error && error.status) || "") + " " + String((error && ((error.body && error.body.message) || error.message)) || error).slice(0, 120);
+            diag({ k: "guias-error", why: guideState.error });
+        }
+        guideState.loading = false;
+        guideState.at = Date.now();
+        notifyGuides();
+    }
+
+    function guideWords(text) {
+        return normalize(text).split(" ").filter(w => w.length >= 4 && GUIDE_STOP.indexOf(" " + w + " ") < 0);
+    }
+
+    function suggestGuides(guides, reason) {
+        const words = Array.from(new Set(guideWords(reason)));
+        if (!words.length) return [];
+        const scored = [];
+        for (const g of guides) {
+            const title = " " + normalize(g.title) + " ";
+            const body = " " + normalize(g.text) + " ";
+            let score = 0;
+            for (const w of words) {
+                if (title.indexOf(" " + w) >= 0) score += 3;
+                else if (body.indexOf(" " + w) >= 0) score += 1;
+            }
+            if (score > 0) scored.push({ g, score });
+        }
+        scored.sort((x, y) => y.score - x.score);
+        return scored.slice(0, 5).map(x => x.g);
+    }
+
+    function rememberTicket(channelId, message, channel, botId) {
+        const zones = collectTicketZones(message, channel);
+        const reason = zones
+            .filter(z => z.zone === "content" || z.zone === "embed-title" || z.zone === "embed-description" || z.zone.indexOf("field:") === 0)
+            .map(z => z.text)
+            .join(" ");
+        ticketInfo.set(channelId, { openerId: findTicketOpenerId(message, channel, botId), reason });
+        panel.delete(channelId);
+        if (ticketInfo.size > 100) ticketInfo.delete(ticketInfo.keys().next().value);
+        notifyGuides();
+    }
+
+    function fillGuide(text, info) {
+        const mention = info && info.openerId ? "<@" + info.openerId + ">" : "";
+        return mention ? String(text).split("{user}").join(mention) : String(text);
+    }
+
+    function splitForDiscord(text, max) {
+        const chunks = [];
+        let cur = "";
+        for (const para of String(text).split("\n\n")) {
+            let piece = para;
+            while (piece.length > max) {
+                if (cur) { chunks.push(cur); cur = ""; }
+                chunks.push(piece.slice(0, max));
+                piece = piece.slice(max);
+            }
+            if (cur && (cur + "\n\n" + piece).length > max) { chunks.push(cur); cur = piece; }
+            else cur = cur ? cur + "\n\n" + piece : piece;
+        }
+        if (cur) chunks.push(cur);
+        return chunks.filter(c => c.trim());
+    }
+
+    function sendChunks(channelId, chunks, index, done) {
+        if (index >= chunks.length) { done(true); return; }
+        sendMessage(channelId, chunks[index]).then(function (ok) {
+            if (!ok) { done(false); return; }
+            later(function () { sendChunks(channelId, chunks, index + 1, done); }, 600);
+        });
+    }
+
     function ClaimBar() {
         useProxy(storage);
         const [, force] = React.useState(0);
         React.useEffect(() => {
             const fn = () => force(n => n + 1);
             mountListeners.add(fn);
-            return () => { mountListeners.delete(fn); };
+            guideListeners.add(fn);
+            return () => { mountListeners.delete(fn); guideListeners.delete(fn); };
         }, []);
         // Chat bar is the fallback: hidden while the floating overlay is mounted.
         if (floatingMounted > 0) return null;
-        const { View, Text, Pressable } = ReactNative;
+        const { View, Text, Pressable, ScrollView, TextInput } = ReactNative;
         const h = React.createElement;
+        const rerender = () => { try { force(n => n + 1); } catch (e) { /* unmounted */ } };
         const on = setting("claimEnabled") !== false;
-        return h(View, { style: { flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 12, paddingBottom: 4 } },
-            h(Pressable, {
-                onPress: toggleClaim,
-                hitSlop: 8,
-                style: { backgroundColor: on ? "#3ba55d" : "#ed4245", paddingHorizontal: 14, paddingVertical: 5, borderRadius: 14 }
-            }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "700" } }, on ? "Claim: ON" : "Claim: OFF"))
+        const pill = (key, label, bg, onPress) => h(Pressable, {
+            key,
+            onPress,
+            hitSlop: 8,
+            style: { backgroundColor: bg, paddingHorizontal: 14, paddingVertical: 5, borderRadius: 14, marginLeft: 6 }
+        }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "700" } }, label));
+
+        const pills = [pill("claim", on ? "Claim: ON" : "Claim: OFF", on ? "#3ba55d" : "#ed4245", toggleClaim)];
+        let panelEl = null;
+
+        if (setting("guidesEnabled") !== false) {
+            const chId = String(SelectedChannelStore && SelectedChannelStore.getChannelId ? (SelectedChannelStore.getChannelId() || "") : "");
+            const guides = Array.isArray(storage.guides) ? storage.guides : [];
+            const info = ticketInfo.get(chId) || null;
+            const suggested = info ? suggestGuides(guides, info.reason) : [];
+            if (!panel.has(chId)) panel.set(chId, { open: !!info && setting("guideAutoOpen") !== false, sel: null, armed: false, q: "" });
+            const st = panel.get(chId);
+            pills.push(pill("guides", "Guias" + (suggested.length ? " (" + suggested.length + ")" : ""), "#5865f2", () => {
+                st.open = !st.open;
+                if (st.open && !guides.length && !guideState.loading) loadGuides(true);
+                rerender();
+            }));
+
+            if (st.open) {
+                const small = (key, label, bg, onPress) => h(Pressable, {
+                    key, onPress, hitSlop: 6,
+                    style: { backgroundColor: bg, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 10, marginLeft: 6 }
+                }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "600" } }, label));
+                const sel = st.sel ? guides.find(x => x.id === st.sel) : null;
+                let body;
+
+                if (sel) {
+                    const text = fillGuide(sel.text, info);
+                    const doSend = () => {
+                        if (!st.armed) {
+                            st.armed = true;
+                            rerender();
+                            later(() => { st.armed = false; rerender(); }, 4000);
+                            return;
+                        }
+                        st.armed = false;
+                        rerender();
+                        sendChunks(chId, splitForDiscord(text, 1900), 0, ok => {
+                            toast(ok ? "Guia enviada" : "No se pudo enviar la guia");
+                            diag({ k: "guia-enviada", ok, ch: chId, id: sel.id });
+                        });
+                    };
+                    const doCopy = () => {
+                        try { Clipboard.setString(text); toast("Guia copiada"); } catch (e) { toast("No se pudo copiar"); }
+                    };
+                    const actions = [
+                        small("back", "Volver", "#4e5058", () => { st.sel = null; st.armed = false; rerender(); }),
+                        small("send", st.armed ? "Confirmar envio" : "Enviar", st.armed ? "#ed4245" : "#3ba55d", doSend)
+                    ];
+                    if (Clipboard && typeof Clipboard.setString === "function") actions.splice(1, 0, small("copy", "Copiar", "#4e5058", doCopy));
+                    body = h(View, null,
+                        h(Text, { style: { color: "#ffffff", fontSize: 14, fontWeight: "700", marginBottom: 6 } }, sel.title),
+                        h(ScrollView, { style: { maxHeight: 200 }, nestedScrollEnabled: true },
+                            h(Text, { selectable: true, style: { color: "#dbdee1", fontSize: 13 } }, text)),
+                        h(View, { style: { flexDirection: "row", justifyContent: "flex-end", marginTop: 8 } }, actions)
+                    );
+                } else {
+                    const q = normalize(st.q);
+                    const match = g => !q || normalize(g.title + " " + g.text).indexOf(q) >= 0;
+                    const sugIds = new Set(suggested.map(g => g.id));
+                    const sug = suggested.filter(match);
+                    const others = guides.filter(g => !sugIds.has(g.id) && match(g));
+                    const rowFor = g => h(Pressable, {
+                        key: g.id,
+                        onPress: () => { st.sel = g.id; st.armed = false; rerender(); },
+                        style: { paddingVertical: 8, paddingHorizontal: 10, borderRadius: 8, backgroundColor: "#383a40", marginBottom: 4 }
+                    }, h(Text, { style: { color: "#ffffff", fontSize: 13 } }, g.title));
+                    const label = text => h(Text, { key: "l-" + text, style: { color: "#949ba4", fontSize: 11, fontWeight: "700", marginVertical: 4 } }, text);
+                    const items = [];
+                    if (guideState.loading) items.push(label("Cargando guias..."));
+                    if (guideState.error) items.push(h(Text, { key: "err", style: { color: "#f23f42", fontSize: 12, marginVertical: 4 } }, "Error: " + guideState.error));
+                    if (!guides.length && !guideState.loading && !guideState.error) items.push(label("No hay guias cargadas. Pulsa Actualizar."));
+                    if (sug.length) { items.push(label("SUGERIDAS PARA ESTE TICKET")); for (const g of sug) items.push(rowFor(g)); }
+                    if (others.length) { items.push(label(sug.length ? "TODAS" : "GUIAS")); for (const g of others) items.push(rowFor(g)); }
+                    body = h(View, null,
+                        h(View, { style: { flexDirection: "row", alignItems: "center", marginBottom: 6 } },
+                            h(TextInput, {
+                                value: st.q,
+                                onChangeText: t => { st.q = t; rerender(); },
+                                placeholder: "Buscar guia",
+                                placeholderTextColor: "#80848e",
+                                style: { flex: 1, color: "#ffffff", fontSize: 13, backgroundColor: "#1e1f22", borderRadius: 8, paddingHorizontal: 10, paddingVertical: 4 }
+                            }),
+                            small("refresh", "Actualizar", "#4e5058", () => { loadGuides(true); }),
+                            small("close", "Cerrar", "#4e5058", () => { st.open = false; rerender(); })
+                        ),
+                        h(ScrollView, { style: { maxHeight: 260 }, nestedScrollEnabled: true }, items)
+                    );
+                }
+                panelEl = h(View, { style: { marginHorizontal: 12, marginBottom: 6, padding: 8, borderRadius: 12, backgroundColor: "#2b2d31" } }, body);
+            }
+        }
+
+        return h(View, null,
+            h(View, { style: { flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 12, paddingBottom: 4 } }, pills),
+            panelEl
         );
     }
 
@@ -621,7 +921,7 @@
 
     function Settings() {
         useProxy(storage);
-        const { View, Text, TextInput, Switch, ScrollView } = ReactNative;
+        const { View, Text, TextInput, Switch, ScrollView, Pressable } = ReactNative;
         const h = React.createElement;
         const Forms = vendetta.ui?.components?.Forms;
 
@@ -649,7 +949,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `CasaClaim v10\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `CasaClaim v13\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()} | guias: ${Array.isArray(storage.guides) ? storage.guides.length : 0}${guideState.error ? " ERROR " + guideState.error : ""}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         const fixOn = setting("embedFix") !== false;
@@ -659,6 +959,14 @@
                 h(Text, { style: { color: "#888888" } }, "Arreglo de embeds (error EmbedType)"),
                 h(Switch, { value: fixOn, onValueChange: v => { storage.embedFix = !!v; } }));
 
+        const sw = (label, key) => {
+            const val = setting(key) !== false;
+            return Forms?.FormSwitchRow
+                ? h(Forms.FormSwitchRow, { key, label, value: val, onValueChange: v => { storage[key] = !!v; } })
+                : h(View, { key, style: { flexDirection: "row", justifyContent: "space-between", padding: 12 } },
+                    h(Text, { style: { color: "#888888" } }, label),
+                    h(Switch, { value: val, onValueChange: v => { storage[key] = !!v; } }));
+        };
         const greetOn = setting("greetEnabled") !== false;
         const greetToggle = Forms?.FormSwitchRow
             ? h(Forms.FormSwitchRow, { label: "Saludo al reclamar", value: greetOn, onValueChange: v => { storage.greetEnabled = !!v; } })
@@ -672,6 +980,14 @@
             field("Saludo ({user} = quien abrio el ticket)", "greetText", DEFAULTS.greetText),
             field("Segundo mensaje", "followText", DEFAULTS.followText),
             field("Espera entre mensajes en ms (0-15000)", "greetGapMs", "1200"),
+            field("Frases que bloquean el reclamo (coma)", "skipPhrases", DEFAULTS.skipPhrases),
+            sw("Guias en el chat", "guidesEnabled"),
+            sw("Abrir guias al detectar un ticket", "guideAutoOpen"),
+            field("Canal de guias (ID)", "guideChannelId", DEFAULTS.guideChannelId),
+            h(Pressable, { key: "refresh-guides", onPress: () => { loadGuides(true); }, style: { margin: 12, padding: 10, borderRadius: 10, backgroundColor: "#5865f2", alignItems: "center" } },
+                h(Text, { style: { color: "#ffffff", fontWeight: "700" } }, "Actualizar guias ahora")),
+            h(Text, { key: "guides-status", style: { color: "#888888", fontSize: 12, paddingHorizontal: 12 } },
+                "Guias cargadas: " + (Array.isArray(storage.guides) ? storage.guides.length : 0) + (guideState.loading ? " (cargando...)" : "") + (guideState.error ? " | error: " + guideState.error : "")),
             fixToggle,
             field("Etiquetas de boton (coma)", "claimLabels", DEFAULTS.claimLabels),
             field("Prefijo del canal", "claimPrefix", "ticket-"),
@@ -691,6 +1007,8 @@
             GuildStore = findByStoreName("GuildStore");
             GuildMemberStore = findByStoreName("GuildMemberStore");
             UserStore = findByStoreName("UserStore");
+            SelectedChannelStore = findByStoreName("SelectedChannelStore");
+            Clipboard = findByProps("setString", "getString") || (ReactNative && ReactNative.Clipboard) || null;
             RestAPI = findByProps("getAPIBaseURL", "get", "post");
 
             const missing = [
@@ -705,13 +1023,19 @@
             }
 
             run = {};
+            G.__casaClaimRun = run;
             FluxDispatcher.subscribe("MESSAGE_CREATE", onMessage);
             FluxDispatcher.subscribe("MESSAGE_UPDATE", onMessage);
             patchEmbedFix();
             patchChatInput();
+            later(function () { loadGuides(false); }, 4000);
         },
         onUnload() {
+            if (G.__casaClaimRun === run) G.__casaClaimRun = null;
             run = null;
+            ticketInfo.clear();
+            panel.clear();
+            guideListeners.clear();
             for (const un of unpatches) { try { un(); } catch (e) { /* gone */ } }
             unpatches = [];
             patchReport.length = 0;
