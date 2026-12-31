@@ -12,12 +12,10 @@
         claimDelayMs: 0,
         embedFix: true,
         greetEnabled: true,
-        greetText: "Hola {user}",
-        followText: "En que te puedo ayudar?",
+        greetText: "Buenas! {user}",
+        followText: "",
+        soundEnabled: true,
         greetGapMs: 1200,
-        guidesEnabled: true,
-        guideAutoOpen: true,
-        guideChannelId: "1582177228270080052",
         skipPhrases: "no reclamar, no reclames, no reclamen, no reclamarlo, no lo reclames, no lo reclamen, no claim, no tomar, no atender, do not claim, dont claim, don t claim"
     };
     const CLAIM_BLOCK_WORDS = ["cerrar", "liberar", "close", "release", "unclaim", "delete", "borrar", "cancelar", "cancel"];
@@ -86,15 +84,6 @@
     const mountListeners = new Set();
     const notifyMount = () => { for (const fn of mountListeners) { try { fn(); } catch (e) { /* unmounted */ } } };
     // In-memory counters (reset on reload) plus a persisted ring of the last 25 claim decisions.
-    // ---- Staff guides: read from a channel, suggest them in ticket chats, send on tap ----
-    const ticketInfo = new Map();
-    const panel = new Map();
-    const guideListeners = new Set();
-    const guideState = { loading: false, error: "", at: 0, progress: "" };
-    let notifyPending = false;
-    let SelectedChannelStore = null;
-    let Clipboard = null;
-    const STOP = new Set(("que los las una uno unos unas del con por para como pero mas muy sin sobre este esta esto estos estas ese esa eso hay han son fue ser era ver hola buenas buenos gracias favor tengo tiene tienen quiero puedo puede pueden necesito ayuda cuando donde porque tambien solo todo toda todos todas cada algo algun alguna nada ahora aqui alli estoy estan estaba hacer hace hizo dice dije desde hasta entre otro otra otros otras mismo misma mis tus sus nos les ticket tickets jugador jugadores staff servidor").split(" "));
     const stats = { events: 0, comps: 0, disabled: 0, scrubbed: 0, started: Date.now() };
     function diag(entry) {
         try {
@@ -318,6 +307,27 @@
         try { vendetta.ui.toasts.showToast(text); } catch (e) { /* toasts unavailable */ }
     }
 
+    // Audible/tactile confirmation. Tries Discord's own sound player, then vibration. Every step is best-effort.
+    function playClaimSound(ok) {
+        if (setting("soundEnabled") === false) return;
+        let played = "";
+        try {
+            const sm = findByProps("playSound");
+            if (sm && typeof sm.playSound === "function") {
+                sm.playSound(ok ? "message1" : "call_ringing_beat");
+                played = "playSound";
+            }
+        } catch (e) { /* no sound module */ }
+        try {
+            const V = ReactNative && ReactNative.Vibration;
+            if (V && typeof V.vibrate === "function") {
+                V.vibrate(ok ? [0, 120] : [0, 80, 80, 80, 80, 80]);
+                played = played ? played + "+vibrar" : "vibrar";
+            }
+        } catch (e) { /* no vibration */ }
+        diag({ k: "sonido", ok: ok, via: played || "nada" });
+    }
+
     function sendMessage(channelId, content) {
         if (!RestAPI || typeof RestAPI.post !== "function") return Promise.resolve(false);
         try {
@@ -396,6 +406,8 @@
             if (response?.status === 204) {
                 log.info(`Ticket reclamado en ${channelId} (${customId})`);
                 diag({ k: "claim-ok", ch: channelId, status: 204 });
+                playClaimSound(true);
+                toast("CasaClaim: ticket reclamado");
                 runGreeting(channelId, openerId);
                 return;
             }
@@ -404,6 +416,7 @@
             const detail = String(error?.message ?? error?.body?.message ?? error).slice(0, 200);
             log.warn(`POST /interactions fallo en ${channelId}: ${detail}`);
             diag({ k: "claim-fail", ch: channelId, why: detail, sess: !!payload.session_id });
+            playClaimSound(false);
             toast("CasaClaim: no se pudo reclamar el ticket");
         }
     }
@@ -443,7 +456,6 @@
         });
         if (!button) return;
         if (!ticket) return;
-        if (!ticketInfo.has(channelId)) rememberTicket(channelId, message, channel, message.author && message.author.id ? message.author.id : (message.author_id ?? null));
 
         const stored = MessageStore?.getMessage?.(channelId, message.id);
         const botId = message.author?.id ?? message.author_id ?? stored?.author?.id;
@@ -490,10 +502,6 @@
         const mine = run;
         // Only the newest loaded instance acts, in case an older one is still subscribed after a reinstall.
         if (!mine || G.__casaClaimRun !== mine) return;
-        if (action && ticketInfo.has(String(action.channelId ?? (action.message && action.message.channel_id) ?? "")) && !notifyPending) {
-            notifyPending = true;
-            later(function () { notifyPending = false; notifyGuides(); }, 600);
-        }
         try { Promise.resolve(handleMessage(action)).catch(err => log.error("handleMessage", err)); }
         catch (error) { log.error("handleMessage", error); }
     }
@@ -506,460 +514,25 @@
     }
 
     // Chat button. [components: ChannelHeader, ChannelMessages | source: /eval check on user's build 2026-12-29 | verified live: render not yet seen]
-    function notifyGuides() {
-        for (const fn of guideListeners) { try { fn(); } catch (e) { /* unmounted */ } }
-    }
-
-    function guideTextOf(message) {
-        const parts = [];
-        if (message && typeof message.content === "string" && message.content.trim()) parts.push(message.content.trim());
-        const embeds = message && Array.isArray(message.embeds) ? message.embeds : [];
-        for (const e of embeds) {
-            if (!e) continue;
-            if (e.title) parts.push(String(e.title));
-            if (e.description) parts.push(String(e.description));
-            for (const f of Array.isArray(e.fields) ? e.fields : []) {
-                const n = (f && (f.name ?? f.rawName)) ?? "";
-                const v = (f && (f.value ?? f.rawValue)) ?? "";
-                if (n || v) parts.push(String(n) + "\n" + String(v));
-            }
-        }
-        return parts.join("\n\n").trim().slice(0, 4000);
-    }
-
-    function guideTitleOf(text) {
-        const lines = String(text).split("\n").map(l => l.trim()).filter(Boolean);
-        const first = lines.length ? lines[0] : "Guia";
-        const clean = first.replace(/^[#>*_\s-]+/, "").replace(/[*_`~]+/g, "").trim();
-        return (clean || "Guia").slice(0, 70);
-    }
-
-    function sleep(ms) {
-        return new Promise(function (resolve) { setTimeout(resolve, ms); });
-    }
-
-    async function restGetRetry(url) {
-        for (let attempt = 0; attempt < 3; attempt++) {
-            try {
-                return await RestAPI.get({ url, timeout: 10000, rejectWithError: true });
-            } catch (error) {
-                const status = error && error.status;
-                const wait = status === 429 ? Math.min(8000, Math.ceil(((error.body && error.body.retry_after) || 1) * 1000) + 100) : 0;
-                if (!wait || attempt === 2) throw error;
-                await sleep(wait);
-            }
-        }
-        return null;
-    }
-
-    async function fetchMessageGuides(id) {
-        const out = [];
-        let before = "";
-        for (let page = 0; page < 5; page++) {
-            const res = await restGetRetry("/channels/" + id + "/messages?limit=100" + (before ? "&before=" + before : ""));
-            const list = res && Array.isArray(res.body) ? res.body : [];
-            for (const m of list) {
-                const text = guideTextOf(m);
-                if (text) out.push({ id: String(m.id), title: guideTitleOf(text), text });
-            }
-            if (list.length < 100) break;
-            before = list[list.length - 1].id;
-        }
-        return out.reverse();
-    }
-
-    // Every message of one forum post, oldest first (a long guide can span several messages).
-    async function fetchThreadText(threadId, firstMessage) {
-        const parts = [];
-        let before = "";
-        try {
-            for (let page = 0; page < 3; page++) {
-                const res = await restGetRetry("/channels/" + threadId + "/messages?limit=100" + (before ? "&before=" + before : ""));
-                const list = res && Array.isArray(res.body) ? res.body : [];
-                for (const m of list) {
-                    const t = guideTextOf(m);
-                    if (t) parts.push(t);
-                }
-                if (list.length < 100) break;
-                before = list[list.length - 1].id;
-            }
-        } catch (error) {
-            parts.length = 0;
-        }
-        if (!parts.length) {
-            const t = firstMessage ? guideTextOf(firstMessage) : "";
-            return t;
-        }
-        return parts.reverse().join("\n\n").slice(0, 20000);
-    }
-
-    async function fetchForumGuides(id) {
-        const threads = [];
-        const firstById = {};
-        for (let page = 0; page < 4; page++) {
-            const res = await restGetRetry("/channels/" + id + "/threads/search?sort_by=creation_time&sort_order=desc&limit=25&offset=" + (page * 25));
-            const body = res && res.body ? res.body : null;
-            if (!body) break;
-            const found = Array.isArray(body.threads) ? body.threads : [];
-            const firsts = Array.isArray(body.first_messages) ? body.first_messages : [];
-            for (const m of firsts) { if (m) firstById[String(m.channel_id)] = m; }
-            for (const t of found) threads.push(t);
-            if (!body.has_more || !found.length) break;
-        }
-        const out = [];
-        for (let i = 0; i < threads.length; i++) {
-            const t = threads[i];
-            guideState.progress = (i + 1) + "/" + threads.length;
-            notifyGuides();
-            const text = await fetchThreadText(t.id, firstById[String(t.id)]);
-            if (text) out.push({ id: String(t.id), title: String(t.name || guideTitleOf(text)).slice(0, 70), text });
-            if (i < threads.length - 1) await sleep(250);
-        }
-        return out;
-    }
-
-    async function loadGuides(force) {
-        if (guideState.loading) return;
-        const have = Array.isArray(storage.guides) ? storage.guides.length : 0;
-        if (!force && have && Date.now() - (storage.guidesAt || 0) < 6 * 3600 * 1000) return;
-        const id = String(setting("guideChannelId") || "").trim();
-        if (!id) { guideState.error = "falta el ID del canal de guias"; notifyGuides(); return; }
-        if (!RestAPI || typeof RestAPI.get !== "function") { guideState.error = "RestAPI no disponible"; notifyGuides(); return; }
-        guideState.loading = true;
-        guideState.error = "";
-        notifyGuides();
-        try {
-            const ch = ChannelStore && ChannelStore.getChannel ? ChannelStore.getChannel(id) : null;
-            const forum = !!ch && (ch.type === 15 || ch.type === 16);
-            let list = [];
-            if (forum) {
-                list = await fetchForumGuides(id);
-            } else {
-                try {
-                    list = await fetchMessageGuides(id);
-                } catch (error) {
-                    // A forum channel has no message list: fall back to its posts.
-                    list = await fetchForumGuides(id);
-                }
-            }
-            storage.guides = list.slice(0, 120);
-            storage.guidesAt = Date.now();
-            diag({ k: "guias", n: list.length, forum });
-        } catch (error) {
-            guideState.error = String((error && error.status) || "") + " " + String((error && ((error.body && error.body.message) || error.message)) || error).slice(0, 120);
-            diag({ k: "guias-error", why: guideState.error });
-        }
-        guideState.loading = false;
-        guideState.progress = "";
-        guideState.at = Date.now();
-        notifyGuides();
-    }
-
-    // ---- Local retrieval over the guides: chunks + TF-IDF on lightly stemmed Spanish words. No network, no AI service.
-    const SUFFIXES = ["aciones", "iciones", "amiento", "imiento", "mente", "ciones", "adores", "cion", "adora", "ador", "ando", "iendo", "ados", "adas", "idos", "idas", "ado", "ada", "ido", "ida", "ar", "er", "ir", "es", "s"];
-
-    function stemWord(w) {
-        for (const suf of SUFFIXES) {
-            const min = suf.length <= 2 ? 3 : 4;
-            if (w.length - suf.length >= min && w.endsWith(suf)) return w.slice(0, w.length - suf.length);
-        }
-        return w;
-    }
-
-    function tokenStems(text) {
-        return normalize(text).split(" ").filter(w => w.length >= 3 && !STOP.has(w)).map(stemWord).filter(w => w.length >= 3);
-    }
-
-    function splitLong(p) {
-        const pieces = [];
-        let cur = "";
-        for (const line of String(p).split("\n")) {
-            let l = line;
-            while (l.length > 800) {
-                if (cur) { pieces.push(cur); cur = ""; }
-                pieces.push(l.slice(0, 800));
-                l = l.slice(800);
-            }
-            if (cur && (cur + "\n" + l).length > 800) { pieces.push(cur); cur = l; }
-            else cur = cur ? cur + "\n" + l : l;
-        }
-        if (cur) pieces.push(cur);
-        return pieces;
-    }
-
-    function chunkGuide(text) {
-        const paras = String(text).split("\n\n").map(p => p.trim()).filter(Boolean);
-        const out = [];
-        let cur = "";
-        const flush = () => { if (cur.trim()) out.push(cur.trim()); cur = ""; };
-        for (const p of paras) {
-            for (const piece of (p.length > 900 ? splitLong(p) : [p])) {
-                if (cur && (cur + "\n\n" + piece).length > 700) flush();
-                cur = cur ? cur + "\n\n" + piece : piece;
-                if (cur.length >= 400) flush();
-            }
-        }
-        flush();
-        return out.length ? out : [String(text).slice(0, 900)];
-    }
-
-    let guideIndex = null;
-    let solveCache = { key: "", result: [] };
-
-    function getIndex(guides) {
-        const stamp = (storage.guidesAt || 0) + ":" + guides.length;
-        if (guideIndex && guideIndex.stamp === stamp) return guideIndex;
-        const chunks = [];
-        const df = new Map();
-        for (const g of guides) {
-            if (normalize(g.title).indexOf("guias indice") === 0) continue;
-            const titleStems = new Set(tokenStems(g.title));
-            for (const text of chunkGuide(g.text)) {
-                const tf = new Map();
-                const terms = tokenStems(text);
-                for (const t of terms) tf.set(t, (tf.get(t) || 0) + 1);
-                for (const t of new Set(terms)) df.set(t, (df.get(t) || 0) + 1);
-                chunks.push({ gid: g.id, title: g.title, text, tf, len: terms.length, titleStems });
-            }
-        }
-        guideIndex = { stamp, chunks, df, N: chunks.length };
-        solveCache = { key: "", result: [] };
-        return guideIndex;
-    }
-
-    // Ranks guides against a ticket. Returns up to 3 { g, chunk, cov, label } with the best matching fragment of each guide.
-    function solve(guides, queryText) {
-        const key = (storage.guidesAt || 0) + "|" + guides.length + "|" + queryText;
-        if (solveCache.key === key) return solveCache.result;
-        const idx = getIndex(guides);
-        const known = Array.from(new Set(tokenStems(queryText))).filter(t => idx.df.has(t));
-        let result = [];
-        if (known.length && idx.N) {
-            const idf = t => Math.log(1 + idx.N / (1 + (idx.df.get(t) || 0)));
-            let total = 0;
-            for (const t of known) total += idf(t);
-            const bestByGuide = new Map();
-            for (const c of idx.chunks) {
-                let score = 0;
-                let matched = 0;
-                let hits = 0;
-                for (const t of known) {
-                    const tfv = c.tf.get(t) || 0;
-                    const inTitle = c.titleStems.has(t);
-                    if (!tfv && !inTitle) continue;
-                    hits++;
-                    matched += idf(t);
-                    score += idf(t) * ((tfv ? 1 + Math.log(tfv) : 0) + (inTitle ? 1.5 : 0));
-                }
-                if (!hits) continue;
-                score = score / Math.pow(c.len + 10, 0.25);
-                const cur = bestByGuide.get(c.gid);
-                if (!cur || score > cur.score) bestByGuide.set(c.gid, { c, score, cov: matched / total, hits });
-            }
-            const ranked = Array.from(bestByGuide.values())
-                .filter(x => x.cov >= 0.2 && (x.hits >= 2 || known.length === 1))
-                .sort((x, y) => y.score - x.score)
-                .slice(0, 3);
-            result = ranked.map(x => {
-                const g = guides.find(gg => gg.id === x.c.gid);
-                return { g, chunk: x.c.text, cov: x.cov, label: x.cov >= 0.6 ? "alta" : (x.cov >= 0.35 ? "media" : "baja") };
-            }).filter(x => x.g);
-        }
-        solveCache = { key, result };
-        return result;
-    }
-
-    // Text of the ticket opener's recent messages, used as part of the query.
-    function recentHumanText(chId, openerId) {
-        try {
-            const col = MessageStore && MessageStore.getMessages ? MessageStore.getMessages(chId) : null;
-            let arr = [];
-            if (col) arr = typeof col.toArray === "function" ? col.toArray() : (Array.isArray(col._array) ? col._array : (Array.isArray(col.array) ? col.array : []));
-            const me = UserStore && UserStore.getCurrentUser ? UserStore.getCurrentUser() : null;
-            const meId = me && me.id ? String(me.id) : "";
-            const texts = [];
-            for (const m of arr.slice(-25)) {
-                if (!m || !m.author || m.author.bot) continue;
-                if (meId && String(m.author.id) === meId) continue;
-                if (openerId && String(m.author.id) !== String(openerId)) continue;
-                if (typeof m.content === "string" && m.content.trim()) texts.push(m.content);
-            }
-            return texts.join(" ");
-        } catch (e) {
-            return "";
-        }
-    }
-
-    function rememberTicket(channelId, message, channel, botId) {
-        const zones = collectTicketZones(message, channel);
-        const reason = zones
-            .filter(z => z.zone === "content" || z.zone === "embed-title" || z.zone === "embed-description" || z.zone.indexOf("field:") === 0)
-            .map(z => z.text)
-            .join(" ");
-        ticketInfo.set(channelId, { openerId: findTicketOpenerId(message, channel, botId), reason });
-        panel.delete(channelId);
-        if (ticketInfo.size > 100) ticketInfo.delete(ticketInfo.keys().next().value);
-        notifyGuides();
-    }
-
-    function fillGuide(text, info) {
-        const mention = info && info.openerId ? "<@" + info.openerId + ">" : "";
-        return mention ? String(text).split("{user}").join(mention) : String(text);
-    }
-
-    function splitForDiscord(text, max) {
-        const chunks = [];
-        let cur = "";
-        for (const para of String(text).split("\n\n")) {
-            let piece = para;
-            while (piece.length > max) {
-                if (cur) { chunks.push(cur); cur = ""; }
-                chunks.push(piece.slice(0, max));
-                piece = piece.slice(max);
-            }
-            if (cur && (cur + "\n\n" + piece).length > max) { chunks.push(cur); cur = piece; }
-            else cur = cur ? cur + "\n\n" + piece : piece;
-        }
-        if (cur) chunks.push(cur);
-        return chunks.filter(c => c.trim());
-    }
-
-    function sendChunks(channelId, chunks, index, done) {
-        if (index >= chunks.length) { done(true); return; }
-        sendMessage(channelId, chunks[index]).then(function (ok) {
-            if (!ok) { done(false); return; }
-            later(function () { sendChunks(channelId, chunks, index + 1, done); }, 600);
-        });
-    }
-
     function ClaimBar() {
         useProxy(storage);
         const [, force] = React.useState(0);
         React.useEffect(() => {
             const fn = () => force(n => n + 1);
             mountListeners.add(fn);
-            guideListeners.add(fn);
-            return () => { mountListeners.delete(fn); guideListeners.delete(fn); };
+            return () => { mountListeners.delete(fn); };
         }, []);
         // Chat bar is the fallback: hidden while the floating overlay is mounted.
         if (floatingMounted > 0) return null;
-        const { View, Text, Pressable, ScrollView, TextInput } = ReactNative;
+        const { View, Text, Pressable } = ReactNative;
         const h = React.createElement;
-        const rerender = () => { try { force(n => n + 1); } catch (e) { /* unmounted */ } };
         const on = setting("claimEnabled") !== false;
-        const pill = (key, label, bg, onPress) => h(Pressable, {
-            key,
-            onPress,
-            hitSlop: 8,
-            style: { backgroundColor: bg, paddingHorizontal: 14, paddingVertical: 5, borderRadius: 14, marginLeft: 6 }
-        }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "700" } }, label));
-
-        const pills = [pill("claim", on ? "Claim: ON" : "Claim: OFF", on ? "#3ba55d" : "#ed4245", toggleClaim)];
-        let panelEl = null;
-
-        if (setting("guidesEnabled") !== false) {
-            const chId = String(SelectedChannelStore && SelectedChannelStore.getChannelId ? (SelectedChannelStore.getChannelId() || "") : "");
-            const guides = Array.isArray(storage.guides) ? storage.guides : [];
-            const info = ticketInfo.get(chId) || null;
-            const sols = info && guides.length ? solve(guides, info.reason + " " + recentHumanText(chId, info.openerId)) : [];
-            if (!panel.has(chId)) panel.set(chId, { open: !!info && setting("guideAutoOpen") !== false, sel: null, chunk: null, full: false, armed: false, q: "" });
-            const st = panel.get(chId);
-            pills.push(pill("guides", "Guias" + (sols.length ? " (" + sols.length + ")" : ""), "#5865f2", () => {
-                st.open = !st.open;
-                if (st.open && !guides.length && !guideState.loading) loadGuides(true);
-                rerender();
-            }));
-
-            if (st.open) {
-                const small = (key, label, bg, onPress) => h(Pressable, {
-                    key, onPress, hitSlop: 6,
-                    style: { backgroundColor: bg, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 10, marginLeft: 6 }
-                }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "600" } }, label));
-                const sel = st.sel ? guides.find(x => x.id === st.sel) : null;
-                let body;
-
-                if (sel) {
-                    const showChunk = !!st.chunk && !st.full;
-                    const text = fillGuide(showChunk ? st.chunk : sel.text, info);
-                    const doSend = () => {
-                        if (!st.armed) {
-                            st.armed = true;
-                            rerender();
-                            later(() => { st.armed = false; rerender(); }, 4000);
-                            return;
-                        }
-                        st.armed = false;
-                        rerender();
-                        sendChunks(chId, splitForDiscord(text, 1900), 0, ok => {
-                            toast(ok ? "Texto enviado" : "No se pudo enviar el texto");
-                            diag({ k: "guia-enviada", ok, ch: chId, id: sel.id, parte: showChunk ? "fragmento" : "completa" });
-                        });
-                    };
-                    const doCopy = () => {
-                        try { Clipboard.setString(text); toast("Texto copiado"); } catch (e) { toast("No se pudo copiar"); }
-                    };
-                    const actions = [small("back", "Volver", "#4e5058", () => { st.sel = null; st.chunk = null; st.full = false; st.armed = false; rerender(); })];
-                    if (st.chunk) actions.push(small("toggle", st.full ? "Ver fragmento" : "Guia completa", "#4e5058", () => { st.full = !st.full; st.armed = false; rerender(); }));
-                    if (Clipboard && typeof Clipboard.setString === "function") actions.push(small("copy", "Copiar", "#4e5058", doCopy));
-                    actions.push(small("send", st.armed ? "Confirmar envio" : "Enviar", st.armed ? "#ed4245" : "#3ba55d", doSend));
-                    body = h(View, null,
-                        h(Text, { style: { color: "#ffffff", fontSize: 14, fontWeight: "700" } }, sel.title),
-                        h(Text, { style: { color: "#949ba4", fontSize: 11, fontWeight: "700", marginVertical: 4 } }, showChunk ? "FRAGMENTO RELEVANTE" : "GUIA COMPLETA"),
-                        h(ScrollView, { style: { maxHeight: 220 }, nestedScrollEnabled: true },
-                            h(Text, { selectable: true, style: { color: "#dbdee1", fontSize: 13 } }, text)),
-                        h(View, { style: { flexDirection: "row", justifyContent: "flex-end", marginTop: 8, flexWrap: "wrap" } }, actions)
-                    );
-                } else {
-                    const q = normalize(st.q);
-                    const match = g => !q || normalize(g.title + " " + g.text).indexOf(q) >= 0;
-                    const solIds = new Set(sols.map(x => x.g.id));
-                    const others = guides.filter(g => !solIds.has(g.id) && match(g));
-                    const label = text => h(Text, { key: "l-" + text, style: { color: "#949ba4", fontSize: 11, fontWeight: "700", marginVertical: 4 } }, text);
-                    const rowFor = g => h(Pressable, {
-                        key: g.id,
-                        onPress: () => { st.sel = g.id; st.chunk = null; st.full = true; st.armed = false; rerender(); },
-                        style: { paddingVertical: 8, paddingHorizontal: 10, borderRadius: 8, backgroundColor: "#383a40", marginBottom: 4 }
-                    }, h(Text, { style: { color: "#ffffff", fontSize: 13 } }, g.title));
-                    const solRow = x => h(Pressable, {
-                        key: "s-" + x.g.id,
-                        onPress: () => { st.sel = x.g.id; st.chunk = x.chunk; st.full = false; st.armed = false; rerender(); },
-                        style: { paddingVertical: 8, paddingHorizontal: 10, borderRadius: 8, backgroundColor: "#404eed", marginBottom: 4 }
-                    },
-                        h(Text, { style: { color: "#ffffff", fontSize: 13, fontWeight: "700" } }, x.g.title + "  (coincidencia " + x.label + ")"),
-                        h(Text, { numberOfLines: 3, style: { color: "#e3e5e8", fontSize: 12, marginTop: 2 } }, x.chunk.replace(/\s+/g, " ").slice(0, 260)));
-                    const items = [];
-                    if (guideState.loading) items.push(label("Cargando guias" + (guideState.progress ? " (" + guideState.progress + ")" : "") + "..."));
-                    if (guideState.error) items.push(h(Text, { key: "err", style: { color: "#f23f42", fontSize: 12, marginVertical: 4 } }, "Error: " + guideState.error));
-                    if (!guides.length && !guideState.loading && !guideState.error) items.push(label("No hay guias cargadas. Pulsa Actualizar."));
-                    if (info && guides.length) {
-                        items.push(label("POSIBLES SOLUCIONES SEGUN EL TICKET"));
-                        if (sols.length) for (const x of sols) items.push(solRow(x));
-                        else items.push(h(Text, { key: "nosol", style: { color: "#b5bac1", fontSize: 12, marginBottom: 4 } }, "Sin coincidencia clara con las guias. Busca abajo."));
-                    }
-                    if (others.length) items.push(label(sols.length ? "TODAS LAS GUIAS" : "GUIAS"));
-                    for (const g of others) items.push(rowFor(g));
-                    body = h(View, null,
-                        h(View, { style: { flexDirection: "row", alignItems: "center", marginBottom: 6 } },
-                            h(TextInput, {
-                                value: st.q,
-                                onChangeText: t => { st.q = t; rerender(); },
-                                placeholder: "Buscar guia",
-                                placeholderTextColor: "#80848e",
-                                style: { flex: 1, color: "#ffffff", fontSize: 13, backgroundColor: "#1e1f22", borderRadius: 8, paddingHorizontal: 10, paddingVertical: 4 }
-                            }),
-                            small("refresh", "Actualizar", "#4e5058", () => { loadGuides(true); }),
-                            small("close", "Cerrar", "#4e5058", () => { st.open = false; rerender(); })
-                        ),
-                        h(ScrollView, { style: { maxHeight: 300 }, nestedScrollEnabled: true }, items)
-                    );
-                }
-                panelEl = h(View, { style: { marginHorizontal: 12, marginBottom: 6, padding: 8, borderRadius: 12, backgroundColor: "#2b2d31" } }, body);
-            }
-        }
-
-        return h(View, null,
-            h(View, { style: { flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 12, paddingBottom: 4 } }, pills),
-            panelEl
+        return h(View, { style: { flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 12, paddingBottom: 4 } },
+            h(Pressable, {
+                onPress: toggleClaim,
+                hitSlop: 8,
+                style: { backgroundColor: on ? "#3ba55d" : "#ed4245", paddingHorizontal: 14, paddingVertical: 5, borderRadius: 14 }
+            }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "700" } }, on ? "Claim: ON" : "Claim: OFF"))
         );
     }
 
@@ -1094,7 +667,7 @@
 
     function Settings() {
         useProxy(storage);
-        const { View, Text, TextInput, Switch, ScrollView, Pressable } = ReactNative;
+        const { View, Text, TextInput, Switch, ScrollView } = ReactNative;
         const h = React.createElement;
         const Forms = vendetta.ui?.components?.Forms;
 
@@ -1122,7 +695,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `CasaClaim v14\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()} | guias: ${Array.isArray(storage.guides) ? storage.guides.length : 0}${guideState.error ? " ERROR " + guideState.error : ""}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `CasaClaim v15\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         const fixOn = setting("embedFix") !== false;
@@ -1132,14 +705,6 @@
                 h(Text, { style: { color: "#888888" } }, "Arreglo de embeds (error EmbedType)"),
                 h(Switch, { value: fixOn, onValueChange: v => { storage.embedFix = !!v; } }));
 
-        const sw = (label, key) => {
-            const val = setting(key) !== false;
-            return Forms?.FormSwitchRow
-                ? h(Forms.FormSwitchRow, { key, label, value: val, onValueChange: v => { storage[key] = !!v; } })
-                : h(View, { key, style: { flexDirection: "row", justifyContent: "space-between", padding: 12 } },
-                    h(Text, { style: { color: "#888888" } }, label),
-                    h(Switch, { value: val, onValueChange: v => { storage[key] = !!v; } }));
-        };
         const greetOn = setting("greetEnabled") !== false;
         const greetToggle = Forms?.FormSwitchRow
             ? h(Forms.FormSwitchRow, { label: "Saludo al reclamar", value: greetOn, onValueChange: v => { storage.greetEnabled = !!v; } })
@@ -1149,18 +714,13 @@
 
         return h(ScrollView, null,
             toggle,
+            h(Switch, { value: setting("soundEnabled") !== false, onValueChange: v => { storage.soundEnabled = !!v; } }),
+            h(Text, { style: { color: "#949ba4", fontSize: 12 } }, "Sonido/vibracion al reclamar"),
             greetToggle,
             field("Saludo ({user} = quien abrio el ticket)", "greetText", DEFAULTS.greetText),
-            field("Segundo mensaje", "followText", DEFAULTS.followText),
+            field("Segundo mensaje (vacio = no enviar)", "followText", ""),
             field("Espera entre mensajes en ms (0-15000)", "greetGapMs", "1200"),
             field("Frases que bloquean el reclamo (coma)", "skipPhrases", DEFAULTS.skipPhrases),
-            sw("Guias en el chat", "guidesEnabled"),
-            sw("Abrir guias al detectar un ticket", "guideAutoOpen"),
-            field("Canal de guias (ID)", "guideChannelId", DEFAULTS.guideChannelId),
-            h(Pressable, { key: "refresh-guides", onPress: () => { loadGuides(true); }, style: { margin: 12, padding: 10, borderRadius: 10, backgroundColor: "#5865f2", alignItems: "center" } },
-                h(Text, { style: { color: "#ffffff", fontWeight: "700" } }, "Actualizar guias ahora")),
-            h(Text, { key: "guides-status", style: { color: "#888888", fontSize: 12, paddingHorizontal: 12 } },
-                "Guias cargadas: " + (Array.isArray(storage.guides) ? storage.guides.length : 0) + (guideState.loading ? " (cargando " + guideState.progress + ")" : "") + (guideState.error ? " | error: " + guideState.error : "")),
             fixToggle,
             field("Etiquetas de boton (coma)", "claimLabels", DEFAULTS.claimLabels),
             field("Prefijo del canal", "claimPrefix", "ticket-"),
@@ -1175,13 +735,13 @@
             for (const key of Object.keys(DEFAULTS)) {
                 if (storage[key] === undefined) storage[key] = DEFAULTS[key];
             }
+            if (storage.greetText === "Hola {user}") storage.greetText = DEFAULTS.greetText;
+            if (storage.followText === "En que te puedo ayudar?") storage.followText = "";
             ChannelStore = findByStoreName("ChannelStore");
             MessageStore = findByStoreName("MessageStore");
             GuildStore = findByStoreName("GuildStore");
             GuildMemberStore = findByStoreName("GuildMemberStore");
             UserStore = findByStoreName("UserStore");
-            SelectedChannelStore = findByStoreName("SelectedChannelStore");
-            Clipboard = findByProps("setString", "getString") || (ReactNative && ReactNative.Clipboard) || null;
             RestAPI = findByProps("getAPIBaseURL", "get", "post");
 
             const missing = [
@@ -1201,14 +761,10 @@
             FluxDispatcher.subscribe("MESSAGE_UPDATE", onMessage);
             patchEmbedFix();
             patchChatInput();
-            later(function () { loadGuides(false); }, 4000);
         },
         onUnload() {
             if (G.__casaClaimRun === run) G.__casaClaimRun = null;
             run = null;
-            ticketInfo.clear();
-            panel.clear();
-            guideListeners.clear();
             for (const un of unpatches) { try { un(); } catch (e) { /* gone */ } }
             unpatches = [];
             patchReport.length = 0;
