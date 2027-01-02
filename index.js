@@ -73,6 +73,8 @@
     // Module handles. [source: Vendetta metro lookups | build: unverified on device | verified live: no]
     let ChannelStore = null;
     let MessageStore = null;
+    let SelectedChannelStore = null;
+    const openers = new Map();
     let GuildStore = null;
     let GuildMemberStore = null;
     let UserStore = null;
@@ -303,6 +305,41 @@
         return null;
     }
 
+    const MAX_BUTTONS = 30;
+    const MAX_TEXT = 2000;
+
+    function autotextRules() {
+        const stored = storage.autotext;
+        return Array.isArray(stored) ? stored.filter(r => r && typeof r === "object").slice(0, MAX_BUTTONS) : [];
+    }
+
+    function activeRules() {
+        return autotextRules().filter(r => r.enabled !== false && typeof r.text === "string" && r.text.trim().length > 0);
+    }
+
+    function ruleCaption(rule) {
+        const label = String(rule.label || "").trim() || String(rule.text || "").replace(/\s+/g, " ").trim().slice(0, 18);
+        const emoji = String(rule.emoji || "").trim();
+        return emoji ? emoji + " " + label : label;
+    }
+
+    // Sends a saved text to the selected channel. Line breaks and Discord markdown are kept as typed; a literal "\n" becomes a newline.
+    function sendAutoText(rule) {
+        const channelId = SelectedChannelStore && SelectedChannelStore.getChannelId ? SelectedChannelStore.getChannelId() : null;
+        if (!channelId) { toast("CasaClaim: no hay un canal seleccionado"); return; }
+        let text = String(rule.text || "").split("\\n").join("\n").slice(0, MAX_TEXT);
+        if (text.indexOf("{user}") >= 0) {
+            const opener = openers.get(String(channelId));
+            if (!opener) { toast("CasaClaim: no se sabe quien abrio este ticket ({user})"); return; }
+            text = text.split("{user}").join("<@" + opener + ">");
+        }
+        if (!text.trim()) return;
+        sendMessage(String(channelId), text).then(function (ok) {
+            diag({ k: "autotexto", ok: ok, ch: String(channelId) });
+            if (!ok) toast("CasaClaim: no se pudo enviar el mensaje");
+        });
+    }
+
     function toast(text) {
         try { vendetta.ui.toasts.showToast(text); } catch (e) { /* toasts unavailable */ }
     }
@@ -466,6 +503,10 @@
         if (!applicationId) { diag({ k: "sin-appid", ch: channel.name ?? null }); return; }
 
         const openerId = findTicketOpenerId(message, channel, botId);
+        if (openerId) {
+            openers.set(String(channelId), openerId);
+            if (openers.size > 100) openers.delete(openers.keys().next().value);
+        }
         const delay = clampInt(setting("claimDelayMs"), 0, 15000, DEFAULTS.claimDelayMs);
         later(() => clickClaim({
             openerId,
@@ -496,6 +537,7 @@
     // Chat button. [components: ChannelHeader, ChannelMessages | source: /eval check on user's build 2026-12-29 | verified live: render not yet seen]
     function ClaimBar() {
         useProxy(storage);
+        const [open, setOpen] = React.useState(false);
         const [, force] = React.useState(0);
         React.useEffect(() => {
             const fn = () => force(n => n + 1);
@@ -507,13 +549,25 @@
         const { View, Text, Pressable } = ReactNative;
         const h = React.createElement;
         const on = setting("claimEnabled") !== false;
-        return h(View, { style: { flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 12, paddingBottom: 4 } },
-            h(Pressable, {
-                onPress: toggleClaim,
-                hitSlop: 8,
-                style: { backgroundColor: on ? "#3ba55d" : "#ed4245", paddingHorizontal: 14, paddingVertical: 5, borderRadius: 14 }
-            }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "700" } }, on ? "Claim: ON" : "Claim: OFF"))
-        );
+        const rules = activeRules();
+        const pill = (key, label, bg, onPress) => h(Pressable, {
+            key,
+            onPress,
+            hitSlop: 8,
+            style: { backgroundColor: bg, paddingHorizontal: 14, paddingVertical: 5, borderRadius: 14, marginLeft: 6 }
+        }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "700" } }, label));
+        const pills = [pill("claim", on ? "Claim: ON" : "Claim: OFF", on ? "#3ba55d" : "#ed4245", toggleClaim)];
+        if (rules.length) pills.push(pill("textos", open ? "Textos ▲" : "Textos ▼", "#5865f2", () => setOpen(!open)));
+        const rows = [h(View, { key: "pills", style: { flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 12, paddingBottom: 4 } }, pills)];
+        if (open && rules.length) {
+            rows.push(h(View, { key: "textos", style: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", paddingHorizontal: 12, paddingBottom: 4 } },
+                rules.map((rule, i) => h(Pressable, {
+                    key: "t" + i,
+                    onPress: () => sendAutoText(rule),
+                    style: { backgroundColor: "#4e5058", paddingHorizontal: 12, paddingVertical: 6, borderRadius: 12, marginLeft: 6, marginBottom: 4 }
+                }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "600" } }, ruleCaption(rule))))));
+        }
+        return h(View, null, rows);
     }
 
     // Floating draggable button, rendered at the app root so it shows outside chats too.
@@ -663,6 +717,31 @@
             );
         };
 
+        const rulesList = autotextRules();
+        const saveRules = next => { storage.autotext = next.slice(0, MAX_BUTTONS); };
+        const updateRule = (i, patch) => saveRules(rulesList.map((r, j) => (j === i ? Object.assign({}, r, patch) : r)));
+        const small = (key, label, bg, onPress) => h(ReactNative.Pressable, {
+            key, onPress, hitSlop: 6,
+            style: { backgroundColor: bg, paddingHorizontal: 12, paddingVertical: 6, borderRadius: 10, marginRight: 8 }
+        }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "700" } }, label));
+        const input = (key, value, placeholder, onChangeText, multiline) => h(TextInput, {
+            key, value: String(value || ""), placeholder, placeholderTextColor: "#80848e", onChangeText, multiline: !!multiline,
+            style: { color: "#dbdee1", backgroundColor: "#1e1f22", borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginBottom: 6, minHeight: multiline ? 90 : undefined, textAlignVertical: multiline ? "top" : "center" }
+        });
+        const autotextEditor = h(View, { key: "autotext", style: { padding: 12 } },
+            h(Text, { style: { color: "#949ba4", fontSize: 12, fontWeight: "700", marginBottom: 6 } }, "BOTONES DE AUTOTEXTO (" + rulesList.length + "/" + MAX_BUTTONS + ")  |  {user} = quien abrio el ticket"),
+            rulesList.map((rule, i) => h(View, { key: "r" + i, style: { backgroundColor: "#2b2d31", borderRadius: 10, padding: 10, marginBottom: 8 } },
+                input("l", rule.label, "Nombre del boton", v => updateRule(i, { label: v })),
+                input("e", rule.emoji, "Emoji (opcional)", v => updateRule(i, { emoji: v })),
+                input("t", rule.text, "Texto (admite **negrita**, saltos de linea y {user})", v => updateRule(i, { text: v }), true),
+                h(View, { style: { flexDirection: "row", alignItems: "center" } },
+                    small("en", rule.enabled === false ? "Desactivado" : "Activo", rule.enabled === false ? "#4e5058" : "#3ba55d", () => updateRule(i, { enabled: rule.enabled === false })),
+                    small("up", "Subir", "#4e5058", () => { if (i > 0) { const n = rulesList.slice(); const t = n[i - 1]; n[i - 1] = n[i]; n[i] = t; saveRules(n); } }),
+                    small("del", "Borrar", "#ed4245", () => saveRules(rulesList.filter((r, j) => j !== i))))
+            )),
+            rulesList.length < MAX_BUTTONS ? small("add", "+ Anadir boton", "#5865f2", () => saveRules(rulesList.concat([{ label: "", text: "", emoji: "", enabled: true }]))) : null
+        );
+
         const enabled = setting("claimEnabled") !== false;
         const toggle = Forms?.FormSwitchRow
             ? h(Forms.FormSwitchRow, { label: "Auto-claim activado", value: enabled, onValueChange: v => { storage.claimEnabled = !!v; } })
@@ -675,7 +754,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `CasaClaim v19\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `CasaClaim v20\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         const fixOn = setting("embedFix") !== false;
@@ -695,6 +774,7 @@
         return h(ScrollView, null,
             toggle,
             greetToggle,
+            autotextEditor,
             field("Saludo ({user} = quien abrio el ticket)", "greetText", DEFAULTS.greetText),
             field("Segundo mensaje (vacio = no enviar)", "followText", ""),
             field("Espera entre mensajes en ms (0-15000)", "greetGapMs", "1200"),
@@ -716,6 +796,53 @@
             }
             if (storage.greetText === "Hola {user}") storage.greetText = DEFAULTS.greetText;
             if (storage.followText === "En que te puedo ayudar?") storage.followText = "";
+            if (storage.autotext === undefined) {
+                storage.autotext = [
+                {
+                    "label": "Boost",
+                    "emoji": "",
+                    "enabled": true,
+                    "text": "Boostea el servidor y recibe:\n>  **1 Boost** ➜ Rango **TESLA**\n>  **2 Boosts** ➜ Rango **TOXICO**\n\n**Ten en cuenta:**\n- La recompensa dura **una semana**. Si tu boost sigue activo cuando termina, puedes renovarla."
+                },
+                {
+                    "label": "Trade",
+                    "emoji": "",
+                    "enabled": true,
+                    "text": "Para evitar estafas, necesito que me respondan lo siguiente:\n> - Los nicks de los participantes.\n> - La modalidad o modalidades.\n> - Lo que va a dar cada uno (especificar)."
+                },
+                {
+                    "label": "Unregister",
+                    "emoji": "",
+                    "enabled": true,
+                    "text": "Para poder procesar tu solicitud, necesitas cumplir con los siguientes requisitos:\n\n1. **Pruebas dentro del servidor:** Un mínimo de 3 fotos o videos tuyos jugando dentro del servidor, para verificar que eres el dueño de la cuenta.\n2. **ID de transacción:** La ID de transacción de una compra pasada realizada en el servidor.\n3. **Video del comprobante:** Un video tuyo entrando a tu Gmail donde se te vea refrescando la página y mostrando el comprobante de pago.\n\n> **Nota:** Todos estos requisitos son **OBLIGATORIOS**."
+                },
+                {
+                    "label": "Unban",
+                    "emoji": "",
+                    "enabled": true,
+                    "text": "Paso a paso para adquirir el unban:\n> 1. Ingresá a la tienda con el nick de **Addned**.\n> 2. Comprá el rango **Tesla** en **FANFBOX**.\n> 3. Enviá el **comprobante de pago** por este medio. Una vez validada la compra, **la administración realizará el unban**."
+                },
+                {
+                    "label": "Derivación-Administracion",
+                    "emoji": "",
+                    "enabled": true,
+                    "text": "Tu caso fue derivado al área de **administración**. Por favor, tené en cuenta lo siguiente:\n> - La resolución puede demorar algunos días, por lo que te pedimos paciencia.\n> - No es necesario que permanezcas conectado.\n> - Cualquier novedad será notificada por este medio.\n> - Evitá etiquetar al Staff."
+                },
+                {
+                    "label": "Derivación-staff",
+                    "emoji": "",
+                    "enabled": true,
+                    "text": "Tu ticket fue derivado. Por favor, tené en cuenta lo siguiente:\n> - No es necesario que permanezcas conectado.\n> - Cualquier novedad será notificada por este medio.\n> - Evitá etiquetar al Staff."
+                },
+                {
+                    "label": "Apply-staff",
+                    "emoji": "",
+                    "enabled": true,
+                    "text": "Para poder validar correctamente tu postulación, por favor enviame lo siguiente:\n> - El enlace de tu perfil de **NameMC**.\n> - Una captura en la que se vea que fuiste seleccionado o mencionado en el canal #postulaciones."
+                }
+            ];
+            }
+            SelectedChannelStore = findByStoreName("SelectedChannelStore");
             ChannelStore = findByStoreName("ChannelStore");
             MessageStore = findByStoreName("MessageStore");
             GuildStore = findByStoreName("GuildStore");
