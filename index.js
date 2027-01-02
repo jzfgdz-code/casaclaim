@@ -546,7 +546,7 @@
         }, []);
         // Chat bar is the fallback: hidden while the floating overlay is mounted.
         if (floatingMounted > 0) return null;
-        const { View, Text, Pressable } = ReactNative;
+        const { View, Text, Pressable, Modal, ScrollView } = ReactNative;
         const h = React.createElement;
         const on = setting("claimEnabled") !== false;
         const rules = activeRules();
@@ -554,20 +554,28 @@
             key,
             onPress,
             hitSlop: 8,
-            style: { backgroundColor: bg, paddingHorizontal: 14, paddingVertical: 5, borderRadius: 14, marginLeft: 6 }
+            style: { backgroundColor: bg, paddingHorizontal: 12, paddingVertical: 5, borderRadius: 14, marginLeft: 6 }
         }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "700" } }, label));
         const pills = [pill("claim", on ? "Claim: ON" : "Claim: OFF", on ? "#3ba55d" : "#ed4245", toggleClaim)];
-        if (rules.length) pills.push(pill("textos", open ? "Textos ▲" : "Textos ▼", "#5865f2", () => setOpen(!open)));
-        const rows = [h(View, { key: "pills", style: { flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 12, paddingBottom: 4 } }, pills)];
-        if (open && rules.length) {
-            rows.push(h(View, { key: "textos", style: { flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", paddingHorizontal: 12, paddingBottom: 4 } },
-                rules.map((rule, i) => h(Pressable, {
-                    key: "t" + i,
-                    onPress: () => sendAutoText(rule),
-                    style: { backgroundColor: "#4e5058", paddingHorizontal: 12, paddingVertical: 6, borderRadius: 12, marginLeft: 6, marginBottom: 4 }
-                }, h(Text, { style: { color: "#ffffff", fontSize: 12, fontWeight: "600" } }, ruleCaption(rule))))));
+        if (rules.length && Modal) pills.push(pill("textos", "Textos", "#5865f2", () => setOpen(true)));
+        const kids = [h(View, { key: "pills", style: { flexDirection: "row", justifyContent: "flex-end", paddingHorizontal: 12, paddingBottom: 4 } }, pills)];
+        if (Modal && rules.length) {
+            // The texts live in a modal so the header layout is never touched.
+            kids.push(h(Modal, { key: "modal", visible: open, transparent: true, animationType: "fade", onRequestClose: () => setOpen(false) },
+                h(Pressable, { onPress: () => setOpen(false), style: { flex: 1, backgroundColor: "rgba(0,0,0,0.55)", justifyContent: "flex-end" } },
+                    h(Pressable, { onPress: () => {}, style: { backgroundColor: "#2b2d31", borderTopLeftRadius: 16, borderTopRightRadius: 16, padding: 12, maxHeight: "70%" } },
+                        h(Text, { style: { color: "#949ba4", fontSize: 11, fontWeight: "700", marginBottom: 8 } }, "TEXTOS RAPIDOS (toca para enviar)"),
+                        h(ScrollView, null,
+                            h(View, { style: { flexDirection: "row", flexWrap: "wrap" } },
+                                rules.map((rule, i) => h(Pressable, {
+                                    key: "t" + i,
+                                    onPress: () => { setOpen(false); sendAutoText(rule); },
+                                    style: { backgroundColor: "#4e5058", paddingHorizontal: 14, paddingVertical: 9, borderRadius: 12, marginRight: 8, marginBottom: 8 }
+                                }, h(Text, { style: { color: "#ffffff", fontSize: 14, fontWeight: "600" } }, ruleCaption(rule)))))),
+                        h(Pressable, { onPress: () => setOpen(false), style: { alignSelf: "center", paddingVertical: 8, paddingHorizontal: 20 } },
+                            h(Text, { style: { color: "#b5bac1", fontSize: 13 } }, "Cerrar"))))));
         }
-        return h(View, null, rows);
+        return h(View, { style: { flexShrink: 0, alignSelf: "flex-end" } }, kids);
     }
 
     // Floating draggable button, rendered at the app root so it shows outside chats too.
@@ -754,7 +762,7 @@
         const lines = (Array.isArray(storage.diag) ? storage.diag : []).slice(-25).reverse().map(e => JSON.stringify(e));
         const diagBlock = h(View, { style: { padding: 12 } },
             h(DText, { selectable: true, style: { color: "#888888", fontSize: 11 } },
-                `CasaClaim v20\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
+                `CasaClaim v21\nDIAG desde hace ${mins} min | eventos: ${stats.events} | con botones: ${stats.comps} | con auto-claim apagado: ${stats.disabled} | embeds limpiados: ${stats.scrubbed}\nRestAPI: ${!!RestAPI} | sesion: ${!!getSessionId()}\nparches: ${patchReport.join(" ") || "ninguno"} | overlay montado: ${floatingMounted > 0}\n` + (lines.join("\n") || "(sin entradas)"))
         );
 
         const fixOn = setting("embedFix") !== false;
